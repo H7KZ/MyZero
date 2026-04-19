@@ -1,6 +1,7 @@
 # ZeroDepartureBoard
 
-Public transport departure board on Raspberry Pi Zero 2 WH. PIR motion sensor wakes a 128×64 OLED, which shows upcoming departures fetched from a backend API.
+Public transport departure board on Raspberry Pi Zero 2 WH. PIR motion sensor wakes a 128×64 OLED, which shows upcoming
+departures fetched from a backend API.
 
 ```
 PIR sensor ──[motion]──► fetch /departures ──► SH1106 OLED
@@ -12,32 +13,51 @@ PIR sensor ──[motion]──► fetch /departures ──► SH1106 OLED
 
 ## Hardware
 
-| Component | Notes |
-|-----------|-------|
-| Raspberry Pi Zero 2 WH | target board |
-| SH1106 128×64 OLED | I2C on `/dev/i2c-1` |
-| PIR motion sensor | GPIO, BCM numbering |
+| Component              | Notes                                       |
+|------------------------|---------------------------------------------|
+| Raspberry Pi Zero 2 WH | target board                                |
+| SH1106 128×64 OLED     | I2C on `/dev/i2c-1`                         |
+| PIR motion sensor      | GPIO, BCM numbering                         |
+| Tactile button         | GPIO, cycles through stops (optional)       |
+| White LED + resistor   | GPIO, lit when display is active (optional) |
 
 **OLED wiring (I2C):**
 
-| OLED pin | Pi pin |
-|----------|--------|
-| VCC | 3.3V (pin 1) |
-| GND | GND (pin 6) |
-| SCL | GPIO 3 / SCL (pin 5) |
-| SDA | GPIO 2 / SDA (pin 3) |
+| OLED pin | Pi pin               |
+|----------|----------------------|
+| VCC      | 3.3V (pin 1)         |
+| GND      | GND (pin 6)          |
+| SCL      | GPIO 3 / SCL (pin 5) |
+| SDA      | GPIO 2 / SDA (pin 3) |
 
-**PIR wiring:** VCC → 5V, GND → GND, OUT → configured `PIR_GPIO_PIN` (BCM).
+**PIR wiring:** VCC → 5V, GND → GND, OUT → `PIR_GPIO_PIN` (BCM).
+
+**Button wiring:** one leg → `BUTTON_GPIO_PIN` (BCM), other leg → GND. Uses internal pull-up (active LOW).
+
+**LED wiring:** `LED_GPIO_PIN` (BCM) → 330Ω resistor → LED anode → LED cathode → GND.
 
 ## Display layout
+
+Single stop (clock in header):
 
 ```
 ┌─────────────────────┐
 │Example St      12:34│  ← stop name + local clock
-│22   North Loop    2m │  ← line · destination · minutes
+│22   North Loop    2m │
 │20   City Park    5m │
 │35   Airport     12m │
 │A    East Depot   18m│
+└─────────────────────┘
+```
+
+Multiple stops (index replaces clock, button cycles):
+
+```
+┌─────────────────────┐
+│Example Station   1/2│  ← stop name + index
+│S1   Main Station  3m │
+│S3   West Side     8m │
+│...                   │
 └─────────────────────┘
 ```
 
@@ -52,16 +72,18 @@ cp .env.example .env
 $EDITOR .env
 ```
 
-| Key | Description |
-|-----|-------------|
-| `BACKEND_URL` | Base URL of the backend server |
-| `BACKEND_API_KEY` | Bearer token (leave empty if no auth) |
-| `BACKEND_TIMEOUT_SECS` | HTTP timeout in seconds |
-| `PIR_GPIO_PIN` | BCM GPIO pin number for PIR sensor |
-| `IDLE_TIMEOUT_SECS` | Seconds of no motion before display sleeps |
-| `POLL_INTERVAL_SECS` | How often to re-fetch while display is active |
-| `STOP_NAME` | Fallback stop name if backend omits `stop_name` |
-| `MAX_DEPARTURES` | Max rows on display (4 fits with header) |
+| Key                    | Description                                        |
+|------------------------|----------------------------------------------------|
+| `BACKEND_URL`          | Base URL of the backend server                     |
+| `BACKEND_API_KEY`      | Bearer token (leave empty if no auth)              |
+| `BACKEND_TIMEOUT_SECS` | HTTP timeout in seconds                            |
+| `PIR_GPIO_PIN`         | BCM GPIO pin for PIR sensor                        |
+| `BUTTON_GPIO_PIN`      | BCM GPIO pin for stop-cycle button. `0` = disabled |
+| `LED_GPIO_PIN`         | BCM GPIO pin for active-state LED. `0` = disabled  |
+| `IDLE_TIMEOUT_SECS`    | Seconds of no motion before display sleeps         |
+| `POLL_INTERVAL_SECS`   | How often to re-fetch while display is active      |
+| `STOP_NAME`            | Fallback stop name if backend returns empty stops  |
+| `MAX_DEPARTURES`       | Max rows on display (4 fits with header)           |
 
 `.env` is gitignored. `.env.example` is the committed template.
 
@@ -141,6 +163,7 @@ make run       # ssh and execute on Pi
 ```
 
 Or separately:
+
 ```sh
 make build
 make deploy
@@ -149,19 +172,20 @@ make deploy
 If `raspberrypi.local` doesn't resolve, set `PI_HOST` in `Makefile` to the Pi's IP.
 
 SSH key setup (avoids password prompts):
+
 ```sh
 ssh-copy-id pi@raspberrypi.local
 ```
 
 ## Makefile targets
 
-| Target | Action |
-|--------|--------|
-| `make build` | Cross-compile release binary |
-| `make deploy` | `scp` binary to Pi |
-| `make ship` | build + deploy |
-| `make run` | `ssh` and run on Pi |
-| `make check` | clippy + fmt check |
+| Target        | Action                       |
+|---------------|------------------------------|
+| `make build`  | Cross-compile release binary |
+| `make deploy` | `scp` binary to Pi           |
+| `make ship`   | build + deploy               |
+| `make run`    | `ssh` and run on Pi          |
+| `make check`  | clippy + fmt check           |
 
 ## Systemd service (auto-start on boot)
 
@@ -202,7 +226,9 @@ I2C not enabled. `sudo raspi-config` → Interface Options → I2C → Enable �
 Check PIR wiring and `PIR_GPIO_PIN` value. Verify with `gpio readall` (BCM column).
 
 **`[API] Error: …`**
-Backend unreachable. Display shows "Chyba spojeni" and retries every `POLL_INTERVAL_SECS`. Check `BACKEND_URL` and network connectivity.
+Backend unreachable. Display shows "Chyba spojeni" and retries every `POLL_INTERVAL_SECS`. Check `BACKEND_URL` and
+network connectivity.
 
 **Czech characters not rendering**
-Display uses `embedded_graphics::mono_font::iso_8859_2::FONT_6X10` which covers full Czech alphabet. If characters appear as blocks, verify the embedded-graphics version supports iso_8859_2 (requires 0.8+).
+Display uses `embedded_graphics::mono_font::iso_8859_2::FONT_6X10` which covers full Czech alphabet. If characters
+appear as blocks, verify the embedded-graphics version supports iso_8859_2 (requires 0.8+).
