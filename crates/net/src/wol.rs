@@ -51,23 +51,27 @@ pub fn send(mac_str: &str, broadcast: &str, port: u16) -> io::Result<()> {
 mod tests {
     use super::*;
 
+    // Neutral test vector — not any real/example MAC, so editing example MACs
+    // elsewhere can't desync these assertions.
+    const TEST_MAC: [u8; 6] = [0x01, 0x23, 0x45, 0x67, 0x89, 0xAB];
+
     #[test]
     fn parses_dash_and_colon() {
-        let a = parse_mac("AA-BB-CC-DD-EE-FF").unwrap();
-        let b = parse_mac("aa:bb:cc:dd:ee:ff").unwrap();
-        assert_eq!(a, [0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF]);
+        let a = parse_mac("01-23-45-67-89-AB").unwrap();
+        let b = parse_mac("01:23:45:67:89:ab").unwrap();
+        assert_eq!(a, TEST_MAC);
         assert_eq!(a, b);
     }
 
     #[test]
     fn rejects_bad_mac() {
-        assert!(parse_mac("AA-BB-CC-DD-EE").is_err()); // 5 octets
-        assert!(parse_mac("ZZ-BB-CC-DD-EE-FF").is_err()); // non-hex
+        assert!(parse_mac("01-23-45-67-89").is_err()); // 5 octets
+        assert!(parse_mac("ZZ-23-45-67-89-AB").is_err()); // non-hex
     }
 
     #[test]
     fn packet_shape() {
-        let mac = [0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF];
+        let mac = TEST_MAC;
         let pkt = magic_packet(&mac);
         assert_eq!(pkt.len(), 102);
         assert_eq!(&pkt[0..6], &[0xFF; 6]); // 6-byte header
