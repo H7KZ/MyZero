@@ -33,28 +33,18 @@ const fn parse_u64(s: &str) -> u64 {
     v
 }
 
-// ── Wake word ─────────────────────────────────────────────────────────────
-/// Spoken wake word; must match the spelling the Vosk model returns (lowercase).
-pub const WAKE_WORD: &str = env!("WAKE_WORD");
-
-// ── Speech-to-text (Vosk) ─────────────────────────────────────────────────
-/// Directory of the unpacked Vosk model (e.g. vosk-model-small-cs).
-pub const VOSK_MODEL_PATH: &str = env!("VOSK_MODEL_PATH");
-/// Capture + recognition sample rate. Vosk expects 16000 Hz mono.
-pub const AUDIO_SAMPLE_RATE: u32 = parse_u32(env!("AUDIO_SAMPLE_RATE"));
-/// Seconds to keep transcribing after the wake word before giving up.
-pub const LISTEN_TIMEOUT_SECS: u64 = parse_u64(env!("LISTEN_TIMEOUT_SECS"));
-
-// ── Text-to-speech (Piper) ────────────────────────────────────────────────
-/// Piper executable (on PATH or absolute).
-pub const PIPER_BIN: &str = env!("PIPER_BIN");
-/// Piper voice model (.onnx), e.g. a cs_CZ voice.
-pub const PIPER_VOICE: &str = env!("PIPER_VOICE");
-/// ALSA device for playback (e.g. "plughw:1,0"). Empty = default device.
-pub const APLAY_DEVICE: &str = env!("APLAY_DEVICE");
+// ── Sound sensor (clap trigger) ───────────────────────────────────────────
+/// BCM pin wired to the sensor's D0 (digital threshold) output.
+pub const SOUND_GPIO_PIN: u8 = parse_u16(env!("SOUND_GPIO_PIN")) as u8;
+/// Claps required within the window to fire the action.
+pub const CLAP_COUNT: u32 = parse_u32(env!("CLAP_COUNT"));
+/// Window (ms) the claps must all fall within.
+pub const CLAP_WINDOW_MS: u64 = parse_u64(env!("CLAP_WINDOW_MS"));
+/// Debounce (ms) that collapses one clap's burst of edges into a single count.
+pub const CLAP_DEBOUNCE_MS: u64 = parse_u64(env!("CLAP_DEBOUNCE_MS"));
 
 // ── Feedback hardware (optional) ──────────────────────────────────────────
-/// BCM pin for the "listening" LED. None = no LED.
+/// BCM pin for the status LED. None = no LED.
 pub const LED_GPIO_PIN: Option<u8> = {
     let v = parse_u16(env!("LED_GPIO_PIN"));
     if v == 0 {
@@ -63,7 +53,7 @@ pub const LED_GPIO_PIN: Option<u8> = {
         Some(v as u8)
     }
 };
-/// Whether to drive the SH1106 OLED for status/partial text.
+/// Whether to drive the SH1106 OLED for status text.
 pub const ENABLE_OLED: bool = matches!(env!("ENABLE_OLED").as_bytes(), b"true" | b"1" | b"yes");
 
 // ── Wake-on-LAN target ────────────────────────────────────────────────────
