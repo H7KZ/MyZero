@@ -40,6 +40,16 @@ net::probe::wait_up("192.168.1.50", 22, timeout, interval, Duration::from_secs(1
 A TCP knock, not a ping: ICMP needs raw sockets and Windows drops echo by default, while "something answers on 22"
 also proves the machine finished booting rather than merely powering a NIC.
 
+## `http` — just enough client to talk to another service on the Pi
+
+```rust
+let r = net::http::post("127.0.0.1:8080", "/wake", None, Duration::from_secs(3))?;
+if r.is_success() { /* r.body is the JSON */ }
+```
+
+One `POST`, empty body, optional bearer token, one connection — how clapper asks pcctl to wake the PC. No TLS, no
+chunked responses, no redirects; anything needing more should use a real client rather than grow this one.
+
 ## Notes
 
 - Everything here is unit-tested (`cargo test -p net`).
