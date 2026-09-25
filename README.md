@@ -8,13 +8,14 @@ plus the OS provisioning that sets the Pi up.
 ```
 crates/
   devices/            OLED, LED, button, PIR motion, sound sensor, power-switch drivers
-  net/                wake-on-lan + TCP liveness probe
+  net/                wake-on-lan + TCP liveness probe + tiny loopback HTTP client
   config/              runtime .env loader shared by all three apps ("appconfig")
 apps/
   departure-board/    PIR-woken OLED public-transport departure board
-  clapper/            clap on the sound sensor → Wake-on-LAN your PC
-  pcctl/              wake / sleep / shut down the PC — CLI + HTTP control API
-docs/                 setup + usage notes for the remote-PC-control system
+  clapper/            clap on the sound sensor → pcctl wakes your PC
+  pcctl/              wake / sleep / shut down the PC — CLI, HTTP API, phone app
+docs/                 setup + usage notes, ADRs (docs/adr/), research notes
+CONTEXT.md            the domain glossary (power states, callers, …)
 provision/            OS setup/hardening (WiFi, hotspot, headless, systemd)
   pc/windows/         scripts that run on the *PC*: arm WoL, SSH power hook
 Makefile              build / deploy / run helpers
@@ -35,15 +36,15 @@ The Pi is always on and sits on the PC's LAN segment, so it can do the one thing
 packet on the wire. `pcctl` turns that into a wake / sleep / shut-down button you can press from anywhere:
 
 ```
-laptop ──Tailscale──▶ Pi ──magic packet──▶ PC ◀──Moonlight / RDP── laptop
-                       └──ssh forced command──▶ sleep
+phone ──Tailscale (HTTPS)──▶ Pi: pcctl ──magic packet──▶ PC ◀──Moonlight / RDP── laptop
+                                  └──ssh forced command──▶ sleep
 ```
 
 When the network can't help — a board that won't arm its NIC, a hung OS — `pcctl press` closes a contact across
 the motherboard's power-switch header through an optocoupler, exactly like the case button.
 
-- [**docs/remote-pc-setup.md**](docs/remote-pc-setup.md) — the one-time build, end to end: BIOS, PC, router, Pi,
-  Tailscale, the optional GPIO fallback, and the security review.
+- [**docs/remote-pc-setup.md**](docs/remote-pc-setup.md) — the one-time build, step by step: what to install and
+  configure on the PC, the Pi, the phone and the router, in order, each step checked before the next.
 - [**docs/remote-pc-usage.md**](docs/remote-pc-usage.md) — the day-to-day version: Moonlight vs RDP, controllers,
   every way to build a wake button, latency tuning, and troubleshooting.
 
@@ -82,7 +83,8 @@ the binaries as artifacts; trigger it from the Actions tab (`workflow_dispatch`)
 also runs on pull requests.
 
 All three apps cross-compile cleanly with plain `cross` — they're `rppal` GPIO + std (departure-board also
-HTTP/JSON), no native audio/ML libraries. `pcctl` uses no GPIO at all, so it builds and runs on your laptop too.
+HTTP/JSON), no native audio/ML libraries. `pcctl`'s GPIO fallback sits behind its `gpio` feature, so with
+`--no-default-features` it builds and runs on your laptop too.
 The Rust HW crates (`rppal`, `sh1106`) are Linux-only, so on a Windows/macOS host only the pure-std parts build —
 see [AGENTS.md](AGENTS.md) for the exact command.
 
@@ -91,7 +93,7 @@ see [AGENTS.md](AGENTS.md) for the exact command.
 Each app reads its config **at runtime** from a gitignored `.env` (via the shared [`config`](crates/config/README.md)
 crate); a committed `.env.example` documents the keys and is each app's canonical key reference — see its own
 README. `provision` uses the same pattern (`pizero.conf` gitignored, `pizero.conf.example` committed). Real
-secrets — WiFi password, SSH key, the PC's MAC, the `pcctl` API token — never enter git, and no longer live inside
+secrets — WiFi password, SSH key, the PC's MAC, Tailscale logins — never enter git, and no longer live inside
 the binary either: editing config only needs a restart, not a rebuild.
 
 ## Status
@@ -100,8 +102,8 @@ the binary either: editing config only needs a restart, not a rebuild.
 |-----------------------------------------------------|------------------|
 | Cargo workspace + `devices` / `net` / `config`      | ✅               |
 | `departure-board`                                   | ✅ builds for Pi |
-| `clapper` (clap → Wake-on-LAN)                      | ✅ builds for Pi |
-| `pcctl` (wake / sleep / shutdown, CLI + HTTP API)   | ✅ builds + tested |
+| `clapper` (clap → pcctl wake)                       | ✅ builds for Pi |
+| `pcctl` (wake / sleep / shutdown, CLI + API + PWA)  | ✅ builds + tested |
 | `powerswitch` front-panel fallback (GPIO + opto)    | ⏳ needs wiring   |
 | PC-side setup (`provision/pc/windows`)              | ⏳ needs a real PC |
 | `provision/` OS setup (idempotent, re-run = update) | ✅               |

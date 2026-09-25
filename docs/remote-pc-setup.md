@@ -1,12 +1,27 @@
 # Remote PC control: one-time setup
 
-The desktop at home is the fast machine, the laptop is the one you carry, and the Pi is the always-on scrap of
-hardware that bridges them. GeForce NOW, but the datacentre is your living room.
+The desktop at home is the fast machine, the laptop and phone are what you carry, and the Pi is the always-on scrap
+of hardware that bridges them. GeForce NOW, but the datacentre is your living room.
 
-This is the *setup* doc — every step, once, in order, each independently verifiable. Day-to-day use and
-troubleshooting are in [`remote-pc-usage.md`](remote-pc-usage.md).
+This is the *setup* doc: every step, once, in order, each one checked before the next. Day-to-day use and
+troubleshooting are in [`remote-pc-usage.md`](remote-pc-usage.md). The words used for the PC's states (Running,
+Asleep, Off, Unresponsive, Down) are defined in [`CONTEXT.md`](../CONTEXT.md).
 
-## The mental model: three independent layers
+## What goes where
+
+| Machine | Install | Configure |
+|---|---|---|
+| **Gaming PC** (Windows) | Tailscale · Sunshine · OpenSSH Server + a `pcpower` account (the setup script does this) | BIOS: Wake-on-LAN on, ErP off · `Setup-RemotePower.ps1` · sleep timeout |
+| **Pi Zero 2** | Raspberry Pi OS (via `provision/`) · `pcctl` · Tailscale · optionally `clapper` | `~/pcctl.env` · `tailscale serve` |
+| **Dev machine** (can be the gaming PC itself) | Rust + `cross` + Docker · this repo | builds the binaries · holds `apps/pcctl/.env` and ships it |
+| **Phone** (Android) | Tailscale · the pcctl web app (installed from Chrome) · Moonlight · optionally HTTP Shortcuts | signed in to Tailscale with a login on `ALLOWED_USERS` |
+| **Laptop** | Tailscale · Moonlight · an RDP client | nothing |
+| **Router** | nothing | DHCP reservation for the PC |
+| **Tailscale admin console** | nothing | MagicDNS + HTTPS certificates on · MFA on your account |
+
+**Nothing is port-forwarded.** Everything remote goes over Tailscale.
+
+## How the pieces fit
 
 ```
 REACH   how packets get to your flat at all          → Tailscale
@@ -14,33 +29,234 @@ POWER   turning the PC on and off                    → pcctl + OpenSSH (+ GPIO
 SCREEN  seeing and using the desktop                  → Sunshine/Moonlight, or RDP
 ```
 
-Nothing here depends on anything else here. REACH can be tested alone. POWER works on the LAN before Tailscale
-exists. SCREEN comes last. That independence is the point: when something breaks you immediately know which layer
-to look at, instead of debugging three unfamiliar systems at once.
+The three layers are independent. POWER works on the LAN before Tailscale exists, REACH can be tested alone, and
+SCREEN comes last. When something breaks you know which layer to look at.
 
 ```
-laptop ──Tailscale──▶ Pi ──magic packet──▶ PC ◀──Moonlight / RDP── laptop
-                       └──ssh forced command──▶ sleep
+phone ──Tailscale (HTTPS)──▶ Pi: tailscale serve ──▶ pcctl ──magic packet──▶ PC
+                                                        └──ssh forced command──▶ sleep / shutdown
+laptop ──────────────────────Tailscale──────────────────────────────▶ PC (Moonlight / RDP)
 ```
 
-When the network can't help — a board that won't arm its NIC, a hung OS — `pcctl press` closes a contact across the
-motherboard's power-switch header through an optocoupler, exactly like the case button.
+`pcctl` has two doors. `tailscale serve` gives the Pi a real HTTPS address, `https://<pi>.<tailnet>.ts.net`, and
+forwards requests to pcctl's **tailnet listener** with your Tailscale login attached. So there's no token to type,
+and only logins you list get in. The **local listener** on `127.0.0.1` is for programs on the Pi itself, like
+clapper or a timer. The reasoning is in [ADR 0001](adr/0001-tailscale-identity-auth.md).
 
 ---
 
-## Part 1 — Wake-on-LAN, briefly
+## Before you start
 
-A **magic packet** is 102 bytes: six `0xFF` bytes, then the target's 6-byte MAC repeated 16 times. That's the whole
-protocol — no header, no checksum, no reply.
+- A desktop with the **motherboard's own Ethernet port** wired to the router. Wi-Fi WoL is unreliable, and a USB
+  NIC loses power when the PC is off.
+- A Pi Zero 2 W already provisioned and reachable over SSH. Do [getting-started](getting-started.md) steps 1–3
+  first: flash, provision, toolchain.
+- A Tailscale account, with MFA on. It becomes the master key to everything below.
 
-1. **It's layer 2.** The NIC has no IP while the machine is off; the frame has to physically arrive on its wire.
-   This is the single most important fact in this document — it's why the Pi has to live on the PC's LAN segment
-   and why a VPN alone can't do this job.
-2. **The UDP wrapper is a costume.** Ports 9 and 7 are conventions, not requirements — the payload is what
-   matches. `crates/net` sends both.
-3. **It's unauthenticated.** Anyone who can put a frame on your LAN with your MAC in it can boot your PC. Don't
-   rely on SecureOn (a NIC password feature) — it's sent in cleartext and support is patchy. The real answer is
-   "don't let untrusted parties put frames on your LAN" (Part 6).
+---
+
+## Step 1 — PC firmware · *on the PC, in the BIOS/UEFI*
+
+No script can reach these settings.
+
+- Enable **wake from PCI-E/network device**. It's labelled `Wake on LAN`, `Resume by PCI-E Device`, `Power On By
+  PCIE/PCI` or `PME Event Wake`, depending on the board.
+- **Disable ErP/EuP** (standby-power compliance). ErP cuts the standby rail and kills WoL from shutdown outright.
+
+**Check:** shut the PC down. The Ethernet port's link LED stays lit. If it goes dark, the NIC has no standby
+power and nothing later in this doc can fix that.
+
+## Step 2 — Router · *in the router's admin page*
+
+Give the PC a **DHCP reservation** so its LAN IP never moves; `PC_HOST` depends on it. If the Pi is on Wi-Fi,
+also turn off **AP/client isolation**, and keep the Pi off any guest SSID.
+
+**Check:** the reservation is listed, and the PC has that IP after a reboot (`ipconfig`).
+
+## Step 3 — Put pcctl on the Pi · *on the dev machine*
+
+Build it, and let the provisioner install it as a service. The same run creates the Pi's SSH key for reaching the PC.
+
+```sh
+make build BIN=pcctl
+cp target/aarch64-unknown-linux-gnu/release/pcctl provision/bin/
+# in provision/pizero.conf:  INSTALL_PCCTL="yes"
+make bootstrap                     # re-runs install.sh on the Pi; idempotent
+```
+
+The run prints the Pi's public key. It is also on the Pi at `~/.ssh/id_pcctl.pub`. Fetch it for the next step:
+
+```sh
+scp -i .keys/id_ed25519_pizero zero@<pi>.local:.ssh/id_pcctl.pub provision/pc/windows/
+```
+
+**Check:** `provision/pc/windows/id_pcctl.pub` exists. The service won't start yet because it has no config. That
+comes in step 5.
+
+## Step 4 — Arm the PC · *on the PC, elevated PowerShell*
+
+```powershell
+cd provision\pc\windows
+.\Setup-RemotePower.ps1 -Report                       # look first; changes nothing
+.\Setup-RemotePower.ps1 -PublicKey .\id_pcctl.pub     # apply; re-running is the update path
+```
+
+It arms the NIC for magic packets and turns off pattern-wake and Green Ethernet. It disables the part of Fast
+Startup that disarms the NIC. It installs OpenSSH Server with a `pcpower` account whose key is pinned to a
+**forced command**. Whatever the Pi sends, `sshd` runs one dispatcher that accepts only `sleep`, `hibernate`,
+`shutdown` or `status`. The details are in [`provision/pc/windows/README.md`](../provision/pc/windows/README.md).
+
+At the end it prints a block of `.env` lines (`PC_MAC`, `PC_HOST`, `WOL_BROADCASTS`, the SSH commands). Keep that
+window open.
+
+**Check:**
+
+```powershell
+powercfg /a                        # "Standby (S3)" should be available
+powercfg /devicequery wake_armed   # your NIC should be listed
+```
+
+## Step 5 — Configure pcctl · *on the dev machine*
+
+```sh
+make new-env BIN=pcctl             # creates apps/pcctl/.env (gitignored) from the template
+```
+
+Edit `apps/pcctl/.env`:
+
+1. Paste the lines `Setup-RemotePower.ps1` printed, replacing the template's.
+2. Leave `LISTEN_ADDR=127.0.0.1:8080` and `API_TOKEN=` empty. That is the local listener, for the Pi's own
+   programs.
+3. Leave `TAILNET_LISTEN_ADDR=127.0.0.1:8081`. Set `ALLOWED_USERS` to your Tailscale login, e.g.
+   `you@gmail.com`. It's shown under your name in the Tailscale app, or in `tailscale status`.
+
+Every key is explained in [`apps/pcctl/README.md`](../apps/pcctl/README.md#env-reference). Then ship it and start
+the service:
+
+```sh
+make env BIN=pcctl                 # copies it to the Pi as ~/pcctl.env
+ssh zero@<pi>.local "sudo systemctl restart pcctl && systemctl status pcctl --no-pager"
+```
+
+**Check:** the status says `active (running)`, and `make logs BIN=pcctl` shows both listeners:
+`local: http://127.0.0.1:8080` and `tailnet: http://127.0.0.1:8081 — Tailscale identity`.
+
+## Step 6 — Prove it on the LAN · *on the Pi, over SSH*
+
+**Stop here until this works.** Everything after this step assumes it does.
+
+```sh
+ssh -i ~/.ssh/id_pcctl pcpower@<pc-ip> status    # prints the PC's uptime
+ssh -i ~/.ssh/id_pcctl pcpower@<pc-ip> whoami    # must be REFUSED — the forced command at work
+./pcctl status                                   # running — <pc-ip>:22 answering
+./pcctl sleep                                    # the PC goes to sleep
+./pcctl status                                   # down (or asleep/off with a power LED wired)
+./pcctl wake --wait                              # running after a few seconds
+```
+
+If wake fails, see [Troubleshooting](remote-pc-usage.md#troubleshooting). It's almost always the BIOS (step 1) or
+the Wi-Fi caveat below.
+
+## Step 7 — Tailscale everywhere · *on each machine, plus the admin console*
+
+Install Tailscale on the **Pi**, the **PC**, the **phone** and the **laptop**, all signed in to the same
+account:
+
+```sh
+curl -fsSL https://tailscale.com/install.sh | sh && sudo tailscale up     # on the Pi
+```
+
+On Windows, Android and macOS, use the normal app from tailscale.com or the store.
+
+In the [admin console](https://login.tailscale.com/admin/dns), turn on **MagicDNS** and **HTTPS Certificates**.
+Note that machine names end up in public Certificate Transparency logs, so don't name the Pi anything sensitive.
+
+**Check:** `tailscale status` on the laptop lists all four devices. Moonlight and RDP to the PC should say
+`direct`, not `relay`. If you're stuck on relay, forward UDP 41641 to the PC. That's an optimisation, not a
+requirement.
+
+## Step 8 — Put pcctl on the tailnet · *on the Pi*
+
+```sh
+sudo tailscale serve --bg http://127.0.0.1:8081
+tailscale serve status             # shows https://<pi>.<tailnet>.ts.net → 127.0.0.1:8081
+```
+
+`--bg` makes it persistent across reboots. Serve terminates HTTPS and adds a `Tailscale-User-Login` header to every
+request from a tailnet user, stripping any copy a client tried to send. pcctl's tailnet listener admits only
+logins on `ALLOWED_USERS`. It refuses requests with no login, such as tagged devices, with 401, and other people's
+logins with 403.
+
+**Check:** on the laptop, open `https://<pi>.<tailnet>.ts.net`. It shows the PC's state, with no login prompt.
+
+## Step 9 — The phone button · *on the phone (Samsung / Android, Chrome)*
+
+1. Tailscale app: signed in with the login on `ALLOWED_USERS`, and connected.
+2. In Chrome, open `https://<pi>.<tailnet>.ts.net` and wait for the state to show.
+3. **⋮ menu → Add to home screen → Install.** You get a "PC power" icon that opens full-screen like an app.
+
+That's the everyday remote. It shows the state (running, down, …) and offers Wake, Sleep and Shut down.
+
+**Optional, a quick-settings tile:** install [HTTP Shortcuts](https://http-shortcuts.rmy.ch/), a third-party
+open-source app. Create a shortcut with method `POST` and URL `https://<pi>.<tailnet>.ts.net/wake`, with no
+authentication needed. Then add it as a Quick Settings tile. The Tailscale login is attached by the tunnel, not
+the app.
+
+iPhone instead: open the URL in Safari, **Share → Add to Home Screen**.
+
+**Check:** with the PC asleep and the phone on mobile data, tap the icon, then Wake. It goes to `running`.
+
+## Step 10 — Screen · *PC, laptop, phone*
+
+Install Sunshine on the PC and Moonlight on the laptop and phone. **Pair on the LAN first**, then confirm over the
+tailnet. Settings and the RDP alternative are in [`remote-pc-usage.md`](remote-pc-usage.md#part-1--pick-your-screen-tool).
+
+Then close the loop so the PC sleeps by itself when you walk away (on the PC):
+
+```powershell
+powercfg /change standby-timeout-ac 30
+```
+
+---
+
+## Optional — Power LED and front-panel switch · *soldering iron, then dev machine*
+
+Wire the motherboard's **power-LED header** back to a Pi GPIO through an optocoupler (`POWER_LED_GPIO_PIN`).
+`status` can then tell asleep from off from hung, instead of only "running" or "down". Watch your board's LED once
+while the PC sleeps:
+
+- It goes **dark**: set `POWER_LED_SLEEP=dark` (the default, and what Intel's spec prescribes). Asleep and off
+  both show as `down`. A lit LED on a silent PC shows as `unresponsive`.
+- It **blinks**: set `POWER_LED_SLEEP=blink`. Now `asleep` and `off` are told apart.
+
+For boards whose WoL can't work at all, or a hung OS, wire the **PWR_SW / RESET_SW** headers through optocouplers
+too (`POWER_SW_GPIO_PIN`, `RESET_SW_GPIO_PIN`). `pcctl press` then works like the case button. Wiring, the **BCM
+9–27 pin rule** and the other safety rules are in
+[`crates/devices/README.md`](../crates/devices/README.md#the-front-panel-switch--read-this-before-wiring-it).
+
+## Optional — Clap to wake · *Pi*
+
+`clapper` asks pcctl on the same Pi to wake the PC, so it needs no MAC or network settings of its own. See
+[`apps/clapper/README.md`](../apps/clapper/README.md).
+
+---
+
+## Background: why it's built this way
+
+### Wake-on-LAN, briefly
+
+A **magic packet** is 102 bytes: six `0xFF` bytes, then the target's MAC repeated 16 times. There is no header, no
+checksum and no reply.
+
+1. **It's layer 2.** The NIC has no IP while the machine is off, so the frame has to physically arrive on its
+   wire. That's why the Pi has to live on the PC's LAN segment, and why a VPN alone can't do this job.
+2. **The UDP wrapper is a costume.** Ports 9 and 7 are conventions; the payload is what matches. `crates/net`
+   sends both.
+3. **It's unauthenticated.** Anyone who can put a frame on your LAN can boot your PC. Don't rely on SecureOn. The
+   real answer is to keep untrusted parties off your LAN.
+
+Broadcasts don't route, which is why the Pi exists instead of a port-forward. Forwarding UDP 9 to the PC looks
+like it works. Then it silently stops once the router's ARP entry for the sleeping PC expires, after 5–10 minutes.
 
 ### Power states: what can actually be woken
 
@@ -53,74 +269,22 @@ protocol — no header, no checksum, no reply.
 | S4 | Hybrid shutdown (Fast Startup) | **disarmed** | ~10 s | **no** |
 | S5 | Full shutdown | firmware-dependent | ~40 s | only if BIOS keeps NIC armed |
 
-**Fast Startup is the usual culprit.** Windows 10/11 "Shut down" does a hybrid shutdown into S4, and Microsoft's
-own docs are blunt: *"WOL from S4 or S5 is unsupported [after a hybrid shutdown]... Network adapters are explicitly
-not armed for WOL in these cases."* — [Microsoft Learn, Wake on LAN
-behavior](https://learn.microsoft.com/en-us/troubleshoot/windows-client/setup-upgrade-and-drivers/wake-on-lan-feature).
-An *explicit* hibernate leaves the NIC armed; a hybrid shutdown does not, even though both land in S4. The setup
-script disables `HiberbootEnabled` for exactly this reason.
+**Fast Startup is the usual culprit.** Microsoft: *"WOL from S4 or S5 is unsupported [after a hybrid shutdown]...
+Network adapters are explicitly not armed for WOL in these cases."*
+([Microsoft Learn](https://learn.microsoft.com/en-us/troubleshoot/windows-client/setup-upgrade-and-drivers/wake-on-lan-feature)).
+The setup script disables `HiberbootEnabled` for that reason.
 
-**Modern Standby (S0ix)** has replaced S3 on many recent machines, especially laptops, and WoL from it is hit or
-miss — the Ethernet PHY often loses power anyway. Check with `powercfg /a`: "Standby (S3) available" is good; only
-"Standby (S0 Low Power Idle)" means you're stuck with Modern Standby. A desktop with a proper ATX board almost
-always has real S3.
+**Modern Standby (S0ix)** replaces S3 on many recent machines, and WoL from it is hit or miss. Check with `powercfg
+/a`. "Standby (S3) available" is good. A desktop with a proper ATX board almost always has real S3.
 
-**Recommendation: sleep, don't shut down.** ~2 s wake instead of ~40, your session survives, and it's the state
-Windows reliably keeps the NIC armed for. Shut down when you're away for a week; sleep the rest of the time. The
-power difference is real but small — roughly 2–5 W sleeping vs 50–90 W idle-at-desktop, i.e. leaving the PC running
-costs about 20× what sleeping does. Sleep vs. full shutdown is only a couple of kWh a month.
+**Sleep, don't shut down.** Waking takes ~2 s instead of ~40, your session survives, and Windows reliably keeps
+the NIC armed. A sleeping PC draws about 2–5 W, against 50–90 W idling at the desktop.
 
----
+### Sleep vs. hibernate: a trap
 
-## Part 2 — The PC
-
-### In the UEFI/BIOS (manual — no script reaches these)
-
-- Enable **wake from PCI-E/network device** (labelled `Wake on LAN`, `Resume by PCI-E Device`, `Power On By
-  PCIE/PCI`, or `PME Event Wake` depending on the board).
-- **Disable ErP/EuP standby-power compliance mode.** ErP cuts the standby rail and kills WoL from S5 outright — if
-  the Ethernet port's LED is dark with the PC off, this is almost always why.
-- Use the motherboard's own Ethernet port, wired. WoWLAN (Wi-Fi WoL) is unreliable, and a **USB NIC loses bus power
-  at S5** and can never wake the machine.
-
-### Run the setup script
-
-```powershell
-# elevated PowerShell, from provision/pc/windows/
-.\Setup-RemotePower.ps1 -Report                     # what's the state now?
-.\Setup-RemotePower.ps1 -PublicKey .\id_pcctl.pub   # apply
-```
-
-It's idempotent — re-running is the update path. What it changes, and why each piece matters, is in
-[`provision/pc/windows/README.md`](../provision/pc/windows/README.md); the short version:
-
-- Arms the NIC for magic-packet wake, turns off pattern-wake (which would fire on ordinary broadcast traffic) and
-  Energy-Efficient/Green Ethernet.
-- Disables Fast Startup's NIC-disarming behaviour (`HiberbootEnabled`).
-- Installs OpenSSH Server with a standard local account whose key is pinned to a **forced command** — so whatever
-  the Pi asks for, `sshd` discards it and runs one dispatcher script instead, which accepts exactly `sleep` /
-  `hibernate` / `shutdown` / `status`. A compromised Pi buys an attacker the ability to turn the PC off, nothing
-  more. Verify it:
-
-  ```sh
-  ssh -i ~/.ssh/id_pcctl pcpower@<pc-ip> status   # should print uptime
-  ssh -i ~/.ssh/id_pcctl pcpower@<pc-ip> whoami   # must be REFUSED
-  ```
-
-Confirm the result:
-
-```powershell
-powercfg /a                        # is "Standby (S3)" available, or only Modern Standby?
-powercfg /devicequery wake_armed   # your NIC should be listed
-```
-
-### Sleep vs. hibernate: a trap worth knowing about
-
-The command everyone copies off the internet, `rundll32.exe powrprof.dll,SetSuspendState 0,1,0`, ignores its
-arguments — the machine **hibernates whenever hibernation is enabled**, so a requested 2-second sleep becomes a
-15-second hibernate. The PC-side dispatcher calls `SetSuspendState` through P/Invoke instead, which is
-unambiguous. `Setup-RemotePower.ps1 -DisableHibernation` (`powercfg /hibernate off`) removes the ambiguity
-entirely by disabling hibernation and Fast Startup together, at the cost of losing S4 as a fallback.
+The command everyone copies, `rundll32.exe powrprof.dll,SetSuspendState 0,1,0`, ignores its arguments. It
+**hibernates whenever hibernation is enabled**. The PC-side dispatcher calls `SetSuspendState` through P/Invoke
+instead. `Setup-RemotePower.ps1 -DisableHibernation` removes the ambiguity entirely, at the cost of losing S4.
 
 ### If the PC runs Linux instead
 
@@ -129,54 +293,12 @@ sudo ethtool -s enp5s0 wol g          # arm it (not persistent!)
 sudo ethtool enp5s0 | grep Wake-on    # "Wake-on: g" = armed
 ```
 
-Most distros reset this on boot — make it persistent with a small `oneshot` systemd unit that runs `ethtool -s
-<iface> wol g` on `network-online.target`. Point `SLEEP_COMMAND` at `ssh … systemctl suspend` (a narrow sudoers
-rule or a polkit-permitted user) and `SHUTDOWN_COMMAND` at `systemctl poweroff`.
-
----
-
-## Part 3 — The router
-
-Set a **DHCP reservation** for the PC so its LAN IP never moves — `PC_HOST` in `pcctl`'s config depends on this
-staying stable.
-
-Broadcasts don't route, which is the entire reason the Pi exists instead of a port-forwarding rule: a magic packet
-sent from outside the LAN has to be turned back into a local broadcast by something already on the wire.
-Port-forwarding UDP 9 to the PC's IP looks like it works, then silently stops once the router's ARP cache entry for
-a sleeping PC expires (5–10 minutes) — nothing is logged, nothing looks broken. A Pi already on the LAN removes the
-category entirely: it broadcasts locally, no router or ARP lookup in the path.
-
-If the Pi reaches the LAN over Wi-Fi, also check for **AP isolation / client isolation** and turn it off, and keep
-the Pi off any guest SSID (usually a separate broadcast domain by design).
-
----
-
-## Part 4 — The Pi
-
-```sh
-cp apps/pcctl/.env.example apps/pcctl/.env      # fill in PC_MAC, PC_HOST, WOL_BROADCASTS, API_TOKEN, ...
-make ship BIN=pcctl                             # from repo root
-```
-
-Key reference for every value is in [`apps/pcctl/README.md`](../apps/pcctl/README.md#env-reference) — don't
-duplicate it here, that's the one place it's kept current.
-
-Test on the LAN before anything else — **stop here until this works**, everything downstream assumes it:
-
-```sh
-./pcctl status
-./pcctl sleep
-./pcctl wake --wait
-```
-
-**Autostart:** set `INSTALL_PCCTL=yes` in `provision/pizero.conf` and re-run `install.sh` — this also generates
-`~/.ssh/id_pcctl` on the Pi and prints the public half to feed into `Setup-RemotePower.ps1 -PublicKey` on the PC
-(Part 2).
+Make it persistent with a `oneshot` systemd unit on `network-online.target`. Point `SLEEP_COMMAND` at `ssh …
+systemctl suspend` and `SHUTDOWN_COMMAND` at `systemctl poweroff`.
 
 ### The Wi-Fi Pi caveat
 
-If the Pi reaches the LAN over Wi-Fi rather than Ethernet, three things can drop the packet, and `pcctl`'s config
-routes around all three:
+If the Pi reaches the LAN over Wi-Fi, three things can drop the packet. pcctl's config routes around all three:
 
 | Problem | Mitigation |
 |---|---|
@@ -184,90 +306,24 @@ routes around all three:
 | Some access points drop `255.255.255.255` but pass the subnet-directed broadcast | `WOL_BROADCASTS` is a list; put the subnet-directed address first |
 | The Pi is multi-homed (`wlan0` + the fallback hotspot's `uap0`) | `WOL_BIND` pins the source interface |
 
-If Wi-Fi turns out flaky in practice, a USB-Ethernet adapter on the Pi's OTG port removes the last variable — test
-first, you probably won't need it.
+### Security review
 
----
-
-## Part 5 — Tailscale (reach)
-
-A WireGuard mesh with identity-based auth and NAT traversal, installed on the Pi, laptop, phone, and PC:
-
-```sh
-curl -fsSL https://tailscale.com/install.sh | sh && sudo tailscale up
-```
-
-**Why it's the right default here:** zero open ports — nothing listens on your public IP; works behind CGNAT;
-devices get stable `100.x.y.z` addresses, so `pcctl`'s `LISTEN_ADDR` can bind the Pi's tailnet address and be
-reachable from your phone and nowhere else; and the **PC joins the tailnet too**, so Moonlight/RDP go
-device-to-device rather than through the Pi — the Pi's only job stays "put a frame on the wire".
-
-Underneath it's plain [WireGuard](https://www.wireguard.com/) with the painful parts (key exchange, NAT traversal)
-automated by a coordination server; your traffic does not flow through Tailscale's infrastructure except as a
-fallback. `tailscale status` is the one command to remember — it lists every device and says `direct` (good) or
-`relay` (bad, caps a stream around a few Mbps) for each. If you're stuck on relay, forward **UDP 41641** to the PC.
-
-Set `LISTEN_ADDR` to the Pi's `100.x.y.z:8080` and a real `API_TOKEN`, then redeploy and restart the service.
-
-**Gotcha:** this account is now the master key to everything below it. Put MFA on it.
-
-Alternatives: plain WireGuard (same crypto, no NAT-traversal help), Headscale (self-hosted coordination server), or
-a Cloudflare Tunnel in front of `pcctl serve` if you also want the control page reachable from a borrowed browser
-with no client installed — not useful for the streaming half, which is UDP.
-
----
-
-## Part 6 — Security review
-
-What an attacker gets at each step, assuming they've got what they need for the step before:
+What an attacker gets at each step, assuming they already have what the step before needs:
 
 | If they have… | They can… | Because |
 |---|---|---|
 | A packet on your LAN | Boot your PC | WoL is unauthenticated by design |
-| The `pcctl` URL, no token | Nothing | 401; `serve` refuses non-loopback without a token |
-| The `pcctl` token | Wake/sleep/shut down your PC | That's the whole API — no shell, no files |
-| Root on the Pi | Wake/sleep/shut down your PC | The SSH key is pinned to a forced command |
-| Your Tailscale account | Everything on the tailnet | **the real crown jewel** |
+| The pcctl URL, but no tailnet access | Nothing | the `ts.net` name resolves only inside the tailnet; nothing listens publicly |
+| A device on your tailnet, not on `ALLOWED_USERS` | Nothing | 401 (no login, e.g. a tagged device) / 403 (someone else's login) |
+| A malicious web page open on your phone | Nothing | pcctl refuses API requests the browser marks cross-site |
+| Your phone, unlocked | Wake/sleep/shut down your PC | that's the whole API: no shell, no files |
+| A shell on the Pi | Wake/sleep/shut down your PC | the SSH key is pinned to a forced command |
+| Your Tailscale account | Everything on the tailnet | **the real crown jewel**, so put MFA on it |
 
-What actually matters: MFA on the Tailscale account; keep `.env` files off git (gitignored, deployed separately —
-see [`apps/pcctl/README.md`](../apps/pcctl/README.md)); bind `pcctl` to the tailnet address, not `0.0.0.0`; never
-port-forward UDP 9, 3389, or 22 — there is no version of this design that needs an open port; and remember the
-control API is plain HTTP, fine inside the already-encrypted Tailscale tunnel, not outside it without TLS.
-
----
-
-## Part 7 — Optional: the front-panel switch (hardware fallback)
-
-Only needed if Wake-on-LAN can't work on the board at all — Modern Standby with no S3 toggle, a hung OS, a BIOS
-that forgets its settings after a power cut. `pcctl press` closes a contact across the motherboard's `PWR_SW`
-header through an **optocoupler** (never a direct wire — it keeps the two PSUs' grounds separate), in parallel
-with the case button.
-
-Wiring, the BCM 9–27 pin rule (pins 0–8 boot with a pull-up that would hold the button down for ~20 s), and the
-rest of the safety rules are in
-[`crates/devices/README.md`](../crates/devices/README.md#the-front-panel-switch--read-this-before-wiring-it) —
-this is where the invariants live, not duplicated here. Optionally wire the power-LED header back through a second
-optocoupler (`POWER_LED_GPIO_PIN`) for ground-truth "does it have power" that a network probe can't give you.
-
----
-
-## Build order, start to finish
-
-Each step is independently verifiable, so you always know which one broke.
-
-1. **PC, physical.** Wired Ethernet. BIOS: WoL on, ErP off. Confirm the link light stays lit with the PC off.
-2. **PC, Windows.** `Setup-RemotePower.ps1 -Report` first, then for real. Note the MAC it prints.
-3. **Router.** DHCP reservation for the PC.
-4. **Pi, wake only.** Fill in `apps/pcctl/.env`, `make ship BIN=pcctl`, then `./pcctl wake --wait` with the PC
-   asleep. Stop here until this works.
-5. **Pi, power-down.** `INSTALL_PCCTL=yes` + re-run `install.sh` to generate the SSH key; feed its public half to
-   `Setup-RemotePower.ps1 -PublicKey`. Test `./pcctl sleep`, then step 4 again.
-6. **Tailscale** on Pi, laptop, phone, PC. Real `LISTEN_ADDR` and `API_TOKEN`; redeploy, `systemctl restart
-   pcctl`.
-7. **Sunshine + Moonlight**, paired on the LAN first, then confirmed over the tailnet with `direct` in `tailscale
-   status`. See [`remote-pc-usage.md`](remote-pc-usage.md) for the screen-tool setup.
-8. **Polish.** Bookmark the control page on your phone, point Moonlight's HTTP-wake at `/wake?token=…&wait=1`, set
-   `powercfg /change standby-timeout-ac 30`.
+Rules that keep this true, and which pcctl enforces at startup: the tailnet listener must be **loopback**,
+otherwise anyone reaching it directly could forge the identity header. It must also have a non-empty
+`ALLOWED_USERS`. The local listener off loopback needs an `API_TOKEN`. Never port-forward UDP 9, 3389 or 22.
+Keep `.env` files out of git.
 
 ---
 
@@ -278,30 +334,20 @@ Wake-on-LAN and Windows power states:
 - [Microsoft Learn — SetSuspendState function](https://learn.microsoft.com/en-us/windows/desktop/api/PowrProf/nf-powrprof-setsuspendstate)
 - [Dell — Wake-on-LAN troubleshooting and best practices](https://www.dell.com/support/kbdoc/en-us/000129137/wake-on-lan-wol-troubleshooting-best-practices)
 - [ArchWiki — Wake-on-LAN](https://wiki.archlinux.org/title/Wake-on-LAN)
-- [Wikipedia — Wake-on-LAN](https://en.wikipedia.org/wiki/Wake-on-LAN)
 
 Packet delivery, ARP and directed broadcast:
 - [Cisco Community — WoL, ARP cache, unicast, directed broadcast](https://community.cisco.com/t5/switching/wake-on-lan-not-working-arp-cache-unicast-direct-broadcast/td-p/3407936)
-- [SmallNetBuilder — Wake Up Your LAN!](https://www.smallnetbuilder.com/lanwan/lanwan-howto/wake-up-your-lan/)
 
-Remote access:
-- [Tailscale — Making a Wake-on-LAN server using Tailscale, UpSnap, and Raspberry Pi](https://tailscale.com/blog/wake-on-lan-tailscale-upsnap)
-- [Tailscale vs WireGuard vs Cloudflare Tunnel (2026)](https://www.binarytechlabs.com/tailscale-vs-wireguard-vs-cloudflare-tunnel/)
+Remote access and identity:
+- [Tailscale — Serve](https://tailscale.com/kb/1312/serve) (identity headers, localhost-only backends)
+- [Tailscale — Enabling HTTPS](https://tailscale.com/kb/1153/enabling-https)
+- More primary-source notes: [`docs/research/2026-09-25-pcctl-options.md`](research/2026-09-25-pcctl-options.md)
 
 Remote shutdown:
 - [Microsoft Learn — OpenSSH Server configuration for Windows](https://learn.microsoft.com/en-us/windows-server/administration/openssh/openssh-server-configuration)
 - [Win32-OpenSSH — public key authentication setup](https://github.com/PowerShell/Win32-OpenSSH/wiki/Setup-public-key-based-authentication-for-windows)
-- [OpenSSH for Windows and administrators_authorized_keys](https://journal.jadaptive.com/openssh-windows-administrators-authorized-keys/)
-- [Sysinternals — PsShutdown](https://learn.microsoft.com/sysinternals/downloads/psshutdown)
-- [PhotoStructure — Wake-on-LAN with systemd](https://photostructure.com/coding/wake-on-lan/)
 
 Hardware fallback:
-- [Remotely press a power button — Pi + optocoupler](https://medium.com/@larsborn/remotely-press-a-power-button-e03f30347536)
-- [Raspberry Pi forums — default GPIO pull state at boot](https://forums.raspberrypi.com/viewtopic.php?t=123427)
+- Intel *Front Panel I/O Connectivity Design Guide* (doc 600569): power-LED pull-ups and blink states, and
+  power-switch timing (see the research notes for the copy used)
 - [rppal — `OutputPin` and reset-on-drop](https://docs.rs/rppal/latest/rppal/gpio/struct.OutputPin.html)
-
-> **Caveat on the list above:** an earlier draft of this document also cited Microsoft's PnPCapabilities support
-> article as the mechanism `Setup-RemotePower.ps1` uses to keep the NIC powered. That's wrong — the script
-> deliberately avoids `PnPCapabilities` (its bit meanings are unreliable across drivers) and uses the
-> `MSPower_DeviceEnable` WMI class instead. See `provision/pc/windows/Setup-RemotePower.ps1` for the actual
-> mechanism.

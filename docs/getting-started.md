@@ -121,9 +121,20 @@ PIR-woken OLED public-transport display. Wiring (OLED I2C, PIR sensor) and `.env
 
 **Check it worked:** OLED lights up on PIR motion and shows departure data.
 
-## 9. Optional: clapper (clap → Wake-on-LAN)
+## 9. Optional: pcctl (remote PC control)
 
-Goal: clap near the KY-038 sensor to send a magic packet to your PC.
+Goal: wake/sleep/shutdown a PC from a phone app, anywhere, via Tailscale (plus an optional GPIO fallback).
+
+It spans four machines — PC, Pi, phone, router — so it has its own step-by-step walkthrough with a
+what-goes-where table: **[docs/remote-pc-setup.md](remote-pc-setup.md)**. It starts from where this page leaves
+off (a provisioned Pi and a working toolchain). Day-to-day use: [docs/remote-pc-usage.md](remote-pc-usage.md).
+
+**Check it worked:** the "PC power" app on your phone shows `running`, and Sleep / Wake work from mobile data.
+
+## 10. Optional: clapper (clap → pcctl wake)
+
+Goal: clap near the KY-038 sensor to wake your PC. clapper asks pcctl on the same Pi to do the waking, so do
+step 9 (pcctl) first.
 
 Wire the KY-038: `+` → 5V (pin 2/4), `GND` → GND, `D0` → any GPIO (A0 unused, no ADC needed) — set that pin in
 `SOUND_GPIO_PIN` in `clapper.env` (default `17`). Optional status LED and SH1106 OLED are also configurable; full
@@ -131,19 +142,5 @@ pinout in [crates/devices/README.md](../crates/devices/README.md#wiring).
 
 Do steps 4–7 with `BIN=clapper` and `INSTALL_CLAPPER=yes`.
 
-**Check it worked:** clap twice near the sensor within `CLAP_WINDOW_MS`; the target PC wakes. `journalctl -u
-clapper -f` on the Pi shows detected claps.
-
-## 10. Optional: pcctl (remote PC control)
-
-Goal: wake/sleep/shutdown a PC over the network (and a GPIO fallback), from anywhere via Tailscale.
-
-Do steps 4–7 with `BIN=pcctl` and `INSTALL_PCCTL=yes`. Then run
-`provision/pc/windows/Setup-RemotePower.ps1` on the PC using the public key `install.sh` prints, to arm
-Wake-on-LAN and install the SSH power hook.
-
-This is the shallow version — BIOS WoL settings, router config, Tailscale, and the GPIO power-switch fallback are
-covered end to end in **[docs/remote-pc-setup.md](remote-pc-setup.md)**; day-to-day use in
-[docs/remote-pc-usage.md](remote-pc-usage.md).
-
-**Check it worked:** `ssh zero@<pi> "pcctl wake"` (or the HTTP API) brings the PC out of sleep.
+**Check it worked:** `./clapper wake` on the Pi wakes the PC; then clap twice near the sensor within
+`CLAP_WINDOW_MS` and it wakes again. `journalctl -u clapper -f` on the Pi shows detected claps.

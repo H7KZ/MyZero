@@ -1,18 +1,19 @@
 # Using the remote PC: day to day
 
-[`remote-pc-setup.md`](remote-pc-setup.md) is the one-time build — BIOS, PC, router, Pi, Tailscale. This one is
-what to press once it's all working, and what to do when it isn't.
+[`remote-pc-setup.md`](remote-pc-setup.md) is the one-time build — what to install on which machine, step by step.
+This one is what to press once it's all working, and what to do when it isn't.
 
-## What goes on each device
+## What the state means
 
-| Device | Install | Why |
+The phone app and `pcctl status` report one of five states:
+
+| State | Means | What to do |
 |---|---|---|
-| **Gaming PC** | Tailscale, Sunshine, OpenSSH (via the setup script) | Joins the tailnet, streams the screen, accepts power commands |
-| **Laptop** | Tailscale, Moonlight, an RDP client | Two screens onto the same machine — pick per task |
-| **Phone** | Tailscale, Moonlight (optional), Shortcuts / HTTP Shortcuts | The power button in your pocket |
-| **Pi Zero 2** | Tailscale, `pcctl` | Wakes the PC; the only device that must stay on |
-
-Tailscale is the one piece all of it needs — it's what makes any of this work without opening a port.
+| **running** | The PC answers on its probe port | Connect — Moonlight or RDP |
+| **asleep** | Silent, power LED blinking *(needs the LED wired, `POWER_LED_SLEEP=blink`)* | Wake |
+| **off** | Silent, power LED dark *(same condition)* | Wake — works if wake-from-shutdown does |
+| **down** | Silent, and the Pi can't tell asleep from off (no LED wired, or the board's LED is dark in sleep) | Wake |
+| **unresponsive** | Silent, but the power LED says it's powered (steady; or blinking, on a board whose LED is dark in sleep) — booting, or hung | Wait a minute; then `press`, then `force-off` |
 
 ---
 
@@ -83,42 +84,29 @@ the pad locally and sends inputs upstream; Sunshine recreates it on the PC as a 
 
 ## Part 3 — Every way to trigger a wake
 
-`pcctl serve` is one HTTP endpoint, so anything that can make an HTTP request is a power button.
+pcctl is one HTTPS address on the tailnet — `https://<pi>.<tailnet>.ts.net` — so anything on the tailnet that can
+make an HTTP request is a power button, and needs no password: `tailscale serve` tells pcctl who is asking.
 
 | Trigger | Hardware | Effort | Notes |
 |---|---|---|---|
-| Phone home-screen shortcut | none | 5 min | **Start here.** Feels like a native app. |
-| Browser bookmark to `/?token=…` | none | 1 min | The full control page, any device |
-| Moonlight's built-in HTTP wake | none | 2 min | Wake happens *inside* "start streaming" |
-| Clap | KY-038 (already in this repo) | done | [`apps/clapper`](../apps/clapper/README.md) |
+| **Phone app** (installed from Chrome) | none | 2 min | **Start here.** Shows the state; Wake / Sleep / Shut down. [Setup step 9](remote-pc-setup.md#step-9--the-phone-button--on-the-phone-samsung--android-chrome) |
+| Android quick-settings tile | none | 5 min | [HTTP Shortcuts](https://http-shortcuts.rmy.ch/) → `POST …/wake` |
+| The same page on the laptop | none | 1 min | Bookmark `https://<pi>.<tailnet>.ts.net` |
+| Clap | KY-038 (already in this repo) | done | [`apps/clapper`](../apps/clapper/README.md) — asks pcctl on the Pi |
 | A real button on the Pi | button + 2 wires | 10 min | `devices::button` — a desk button, wired |
-| ESP32 / ESPHome button | ESP32 + button | 1 h | Battery, wireless, put it anywhere |
-| Shelly / Zigbee button | Shelly BLU, hub | 1 h | If you already run Home Assistant |
-| Stream Deck key | Stream Deck | 5 min | Its "Website"/HTTP action hits the URL |
+| Stream Deck key | Stream Deck | 5 min | Its "Website" action opening `…/wake` (the computer must be on the tailnet) |
+| A timer | none | 5 min | systemd timer on the Pi running `pcctl wake` / `pcctl sleep` |
 
-### The phone shortcut (do this one)
+`/wake` accepts GET as well as POST, so a plain "open this URL" action works. Everything else that changes power
+state is POST-only.
 
-**iPhone** — Shortcuts app → new shortcut → *Get Contents of URL*:
+### Moonlight's own wake — LAN only
 
-```
-URL:     http://100.x.y.z:8080/wake?wait=1
-Method:  GET
-Headers: Authorization: Bearer <your API_TOKEN>
-```
-
-*Add to Home Screen*. Make a second one for `/sleep` (method **POST**) and you have the pair.
-
-**Android** — [HTTP Shortcuts](https://http-shortcuts.rmy.ch/) does the same and adds home-screen widgets and
-quick-settings tiles.
-
-Both need Tailscale connected on the phone for the `100.x` address to resolve — it stays connected in the
-background with negligible battery cost.
-
-### Moonlight's own wake
-
-"Configure Wake" on the host tile → point it at `http://100.x.y.z:8080/wake?token=<API_TOKEN>&wait=1`. Press
-*start streaming*; Moonlight wakes the PC, waits, and connects — no separate step. The nicest version of the whole
-system, and the reason `pcctl` serves `/wake` over GET as well as POST.
+Moonlight has no pcctl integration — it sends **its own** magic packets (UDP, to the host's last known addresses
+and the local broadcast) when you start a stream to a sleeping PC. On the **home LAN** that just works, provided
+the PC was paired there and step 1 of the setup is done. **Away from home it can't**: the sleeping PC is
+not on the tailnet, and Moonlight's packets never reach its wire. Away, tap **Wake** in the phone app first, then
+start the stream.
 
 ### And when the network can't help at all
 
@@ -131,19 +119,18 @@ over and pressed the case button. Works when the NIC is dead, WoL was never supp
 
 ## Part 4 — A day in the life
 
-**Morning, working from a café.** Phone shortcut → wake. By the time the laptop lid is up, the PC is on. RDP to
-`100.x.y.z`. Everything is where you left it — asleep, not off. Close the lid; the idle timeout sleeps the PC by
-itself.
+**Morning, working from a café.** Phone app → Wake. By the time the laptop lid is up, the state reads `running`.
+RDP to `100.x.y.z`. Everything is where you left it — asleep, not off. Close the lid; the idle timeout sleeps the
+PC by itself.
 
-**Evening, games on the sofa.** Moonlight → *start streaming*. It wakes the PC itself via the HTTP-wake URL,
-waits, connects. Controller plugged into the laptop. Quit; press *Sleep* on the control page, or let the timeout
-handle it.
+**Evening, games on the sofa.** Same LAN, so Moonlight → *start streaming* wakes the PC on its own. Controller
+plugged into the laptop. Quit; press *Sleep* in the phone app, or let the timeout handle it.
 
 **Away for a week.** `pcctl shutdown` before leaving — a real S5 shutdown saves a few kWh over a week of sleeping.
 To wake it again you'll need wake-from-S5 working (BIOS ErP disabled), or the front-panel switch, which doesn't
 care either way.
 
-**Something's wrong.** `pcctl status` says down but the power LED is lit → it's hung, not off. `pcctl press` asks
+**Something's wrong.** The state reads `unresponsive` (silent, but the power LED is on) → it's hung, not off. `pcctl press` asks
 Windows politely; `pcctl force-off --yes` if it's not listening. Then `pcctl wake`.
 
 Closing the loop so you rarely send a manual sleep at all — set a Windows sleep timeout on AC:
@@ -206,7 +193,10 @@ A triage order, cheapest test first:
 1. **Is the link light on when the PC is off?** Dark = the NIC has no standby power — ErP/EuP in the BIOS, the
    PSU switch, or a USB NIC. No software fixes this.
 2. **`pcctl config`** — is the MAC the *wired* NIC's, and the broadcast address your actual subnet?
-3. **Works from the Pi's shell but not the API?** It's `LISTEN_ADDR`/token/firewall, not WoL.
+3. **Works from the Pi's shell but not the phone?** It's reach or auth, not WoL. `tailscale serve status` on the
+   Pi must show `127.0.0.1:8081`; a **401** means the request carried no Tailscale login (phone signed out, or a
+   tagged device); a **403** names the login that isn't on `ALLOWED_USERS`. `make logs BIN=pcctl` shows every
+   request with the login it came from.
 4. **Works from a wired laptop but not the Pi?** Wi-Fi broadcast bridging — see the Wi-Fi Pi caveat in the setup
    doc. Try `WOL_BROADCASTS=192.168.1.255` only, raise `WOL_REPEAT`, check AP isolation.
 5. **Wakes from sleep but not shutdown?** Expected — Fast Startup. Sleep instead, or explicitly hibernate.
@@ -222,7 +212,9 @@ A triage order, cheapest test first:
 | Sunshine won't stream while RDP is connected | Expected — RDP takes over the console session; sign out of RDP first |
 | Controller stopped working after a Sunshine update | ViGEmBus is no longer bundled — install it from Sunshine's Troubleshooting page |
 | Stream collapses to a slideshow | Almost always a fall back to a DERP relay — check `tailscale status` |
-| Everything works at home, nothing away | Tailscale isn't connected on the client, or you used the LAN IP instead of `100.x` |
+| Everything works at home, nothing away | Tailscale isn't connected on the client, or you used the LAN IP instead of `100.x` / `ts.net` |
+| Moonlight wakes the PC at home, not away | Expected — Moonlight's own WoL only works on the LAN. Wake from the phone app first |
+| State is always `down`, never `asleep`/`off` | No power LED wired, or `POWER_LED_SLEEP=dark` (the board's LED goes out in sleep) — see setup, *Power LED* |
 
 The fallback that always works, when nothing above helps:
 
@@ -236,13 +228,15 @@ pcctl reset --yes         # the reset header
 
 ## The shortest path that actually works
 
+The full walkthrough is [`remote-pc-setup.md`](remote-pc-setup.md); compressed:
+
 1. **BIOS**: Wake-on-LAN on, ErP off. Confirm the Ethernet LED stays lit with the PC off.
-2. **PC**: run `Setup-RemotePower.ps1 -PublicKey …`, then install Tailscale and Sunshine.
-3. **Pi**: `pcctl` with a real `.env`, Tailscale, `LISTEN_ADDR` on the tailnet address, a real token.
+2. **Pi**: pcctl installed by the provisioner; **PC**: `Setup-RemotePower.ps1 -PublicKey …`.
+3. **`.env`**: paste the PC script's lines, set `ALLOWED_USERS` to your Tailscale login, `make env BIN=pcctl`.
 4. **Verify on the LAN first**: `pcctl status` → `pcctl sleep` → `pcctl wake --wait`. Don't move on until boring.
-5. **Laptop**: Tailscale + Moonlight, paired on the LAN, then confirmed over the tailnet with `direct` in
-   `tailscale status`.
-6. **Phone**: one home-screen shortcut for `/wake?wait=1`. Point Moonlight's HTTP-wake at the same URL.
+5. **Tailscale** on Pi, PC, phone, laptop; HTTPS on in the admin console; `sudo tailscale serve --bg
+   http://127.0.0.1:8081` on the Pi.
+6. **Phone**: open the `ts.net` address in Chrome → *Add to home screen*.
 
 Then set `powercfg /change standby-timeout-ac 30` and stop thinking about it — the machine sleeps when you walk
 away and wakes when you ask, and the only thing running around the clock is a Pi drawing about a watt.
@@ -250,5 +244,5 @@ away and wakes when you ask, and the only thing running around the clock is a Pi
 **"Do I need to forward ports?"** No — not for Sunshine, RDP, SSH, or Wake-on-LAN. The one exception: Tailscale
 stuck on `relay` — forward UDP 41641. That's an optimisation, not a requirement.
 
-**"Which IP do I use?"** Always the `100.x.y.z` tailnet one, even at home — one bookmark, one shortcut, nothing to
-change when you leave the flat.
+**"Which address do I use?"** Always the tailnet ones, even at home — one bookmark, nothing to change when you
+leave the flat: the PC's `100.x.y.z` for RDP/Moonlight, and `https://<pi>.<tailnet>.ts.net` for pcctl.

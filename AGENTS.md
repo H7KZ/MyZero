@@ -6,7 +6,7 @@ remote PC control) sharing one hardware layer, plus the OS provisioning that set
 ## Layout
 
 - `crates/devices` — GPIO/OLED drivers (Linux-only, `rppal`/`sh1106`).
-- `crates/net` — Wake-on-LAN + TCP probe, pure std.
+- `crates/net` — Wake-on-LAN + TCP probe + minimal loopback HTTP client, pure std.
 - `crates/config` (`appconfig`) — runtime `.env` loader shared by all three apps.
 - `apps/departure-board`, `apps/clapper`, `apps/pcctl` — the binaries. Each has its own README with its `.env` key
   reference.
@@ -49,13 +49,22 @@ copy, `install.sh` run, rollback-confirm) — see [provision/README.md](provisio
 
 - `[profile.release]` is size-optimized (`opt-level = "z"`, `lto`, `strip`) for the Zero 2's flash/RAM — don't
   "fix" this for compile speed.
-- `pcctl serve` refuses to bind a non-loopback address without `API_TOKEN` set. Don't remove that check.
+- `pcctl serve` has two listeners and auth is decided by which one a request arrived on. `LISTEN_ADDR` off
+  loopback requires `API_TOKEN`; `TAILNET_LISTEN_ADDR` must be loopback and requires a non-empty `ALLOWED_USERS`
+  (it trusts `tailscale serve`'s `Tailscale-User-Login` header). Enforced in `config::check_listeners` and again in
+  `http::serve` — don't remove either. See `docs/adr/0001`.
+- clapper wakes the PC by POSTing to pcctl's local listener — it has no WoL path of its own. Don't add one back.
 - Only one `pcctl` power operation runs at a time, process-wide — preserve that when touching `control.rs`.
 - GPIO safety: the front-panel switch pins (`POWER_SW_GPIO_PIN`, `RESET_SW_GPIO_PIN`) must be BCM 9–27, never
   0–8 (those boot with a pull-up and would hold the PC's power button down at Pi boot). This is enforced in
   `PowerSwitch::new` — don't bypass it.
 - `crates/devices` and anything depending on `rppal`/`sh1106` is Linux-only; keep `pcctl`'s hardware verbs behind
   its `gpio` feature so the rest still builds off-Pi.
+
+## Domain language
+
+`CONTEXT.md` is the glossary (Running / Asleep / Off / Unresponsive / Down, Power operation, Local caller, Allowed
+user, …) — use its terms in code, logs and docs. Architectural decisions live in `docs/adr/`.
 
 ## Docs map
 
