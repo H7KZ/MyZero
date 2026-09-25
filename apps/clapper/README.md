@@ -1,9 +1,13 @@
 # clapper
 
-Clap-activated Wake-on-LAN for the Pi Zero 2. Clap a few times and the Pi boots your PC — no cloud, no accounts, no
+Clap-activated wake for the Pi Zero 2. Clap a few times and the Pi boots your PC — no cloud, no accounts, no
 microphone, no tokens.
 
-> **clap · clap** → Pi sends a Wake-on-LAN magic packet → PC turns on.
+> **clap · clap** → clapper asks [`pcctl`](../pcctl/README.md) on the same Pi to wake the PC → PC turns on.
+
+clapper doesn't send magic packets itself. pcctl already owns the PC's MAC, the broadcast spray that survives Wi-Fi,
+and the rule that only one power operation runs at a time. So a clap is just one more local caller of
+`POST /wake` on pcctl's loopback listener. **pcctl must be installed and running.**
 
 ## How it works
 
@@ -15,7 +19,7 @@ claps within `CLAP_WINDOW_MS` fire the action.
  sound sensor D0 ──edge──►  clap counter (window + debounce)   src/main.rs
                                  │  N claps within the window
                                  ▼
-                          Wake-on-LAN magic packet → PC          [net crate]
+                          POST /wake → pcctl on 127.0.0.1        [net::http]
                           + LED / OLED status (optional)         src/feedback.rs → devices
 ```
 
@@ -30,7 +34,7 @@ claps within `CLAP_WINDOW_MS` fire the action.
 |-------------------|----------------------------------------------------------|
 | `devices::sound`  | Read the sensor's D0 pin, debounced per clap             |
 | `src/main.rs`     | Clap-counting loop → trigger                             |
-| `net` (crate)     | `wol::send` — the Wake-on-LAN magic packet (unit-tested) |
+| `net` (crate)     | `http::post` — minimal loopback HTTP client (unit-tested) |
 | `src/feedback.rs` | Optional LED + OLED status (`devices` crate)             |
 | `src/config.rs`   | Runtime config loaded from `.env` via [`appconfig`](../../crates/config/README.md) |
 
@@ -45,15 +49,16 @@ unconnected. Optional status **LED** (`LED_GPIO_PIN`) and the shared **SH1106 OL
 Pure GPIO + std, so it cross-compiles cleanly (no native libs):
 
 ```sh
-cp .env.example .env      # set WOL_TARGET_MAC, SOUND_GPIO_PIN, …
+cp .env.example .env      # set SOUND_GPIO_PIN; PCCTL_ADDR must match pcctl's LISTEN_ADDR
 make ship BIN=clapper && make run BIN=clapper   # from repo root
 
 ./clapper        # run the clap detector (default)
-./clapper wol    # send the WoL packet once (test the PC wakes)
+./clapper wake   # ask pcctl to wake the PC once (test the whole path)
 ```
 
-The **PC side** needs WoL enabled once: BIOS "Wake on LAN", the NIC's "Wake on Magic Packet" + "Allow this device to
-wake the computer", and Fast Startup off (or wake from Sleep/Hibernate). Pi and PC must share the LAN subnet.
+The PC side is pcctl's: once `pcctl wake --wait` works (see
+[`docs/remote-pc-setup.md`](../../docs/remote-pc-setup.md), step 6), a clap works too. If pcctl isn't running the
+OLED says *pcctl nedostupny*; if pcctl refuses (e.g. another power operation in flight) it says *Buzeni selhalo*.
 
 Tuning: raise `CLAP_DEBOUNCE_MS` if one clap counts twice; lower the sensor's potentiometer sensitivity if ambient noise
 triggers it.
@@ -61,8 +66,8 @@ triggers it.
 ## Autostart (systemd)
 
 Unit at
-[`provision/systemd/clapper.service`](../../provision/systemd/clapper.service), or set `INSTALL_CLAPPER="yes"` in
-`pizero.conf` and run the provisioner.
+[`provision/systemd/clapper.service`](../../provision/systemd/clapper.service) (ordered after `pcctl.service`), or set
+`INSTALL_CLAPPER="yes"` — together with `INSTALL_PCCTL="yes"` — in `pizero.conf` and run the provisioner.
 
 ## `.env` reference
 
@@ -77,6 +82,7 @@ and precedence. No rebuild needed after an edit, just a restart.
 | `CLAP_DEBOUNCE_MS`                                   | Per-clap debounce (collapses one clap's edge burst). |
 | `LED_GPIO_PIN`                                       | Status LED (BCM); `0` = none.                        |
 | `ENABLE_OLED`                                        | `true`/`false` — drive the SH1106.                   |
-| `WOL_TARGET_MAC` / `WOL_BROADCAST_ADDR` / `WOL_PORT` | Wake-on-LAN target.                                  |
+| `PCCTL_ADDR`                                         | pcctl's local listener (its `LISTEN_ADDR`).          |
+| `PCCTL_TOKEN`                                        | Only if that listener requires an `API_TOKEN`.       |
 
-`.env` is **gitignored** (holds the real MAC); `.env.example` is the template.
+`.env` is **gitignored**; `.env.example` is the template.

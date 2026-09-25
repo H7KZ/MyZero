@@ -1005,7 +1005,7 @@ EOF
 # ─────────────────────────────────────────────────────────────
 step_clapper() {
     [[ "${INSTALL_CLAPPER:-no}" != "yes" ]] && return 0
-    section "STEP 10: CLAPPER (clap → Wake-on-LAN)"
+    section "STEP 10: CLAPPER (clap → pcctl wake)"
     dry "install clapper" || return 0
 
     local bin_src="${PKG_DIR}/bin/clapper"

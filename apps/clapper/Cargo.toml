@@ -10,7 +10,7 @@ path = "src/main.rs"
 [dependencies]
 # Shared workspace crates
 devices = { path = "../../crates/devices" } # sound sensor (D0), LED, OLED
-net = { path = "../../crates/net" }         # wake-on-lan
+net = { path = "../../crates/net" }         # loopback HTTP client, to ask pcctl to wake
 appconfig = { workspace = true }            # runtime .env / env-var config
 
 [lints]

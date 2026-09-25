@@ -24,13 +24,11 @@ pub struct Config {
     /// Whether to drive the SH1106 OLED for status text.
     pub enable_oled: bool,
 
-    // ── Wake-on-LAN target ──────────────────────────────────────────────
-    /// MAC of the PC to wake, e.g. "AA-BB-CC-DD-EE-FF" (also accepts ':').
-    pub wol_target_mac: String,
-    /// Broadcast address for the magic packet (usually 255.255.255.255).
-    pub wol_broadcast_addr: String,
-    /// UDP port for the magic packet (conventionally 9, sometimes 7).
-    pub wol_port: u16,
+    // ── What a clap triggers ────────────────────────────────────────────
+    /// `host:port` of pcctl's local listener (its `LISTEN_ADDR`).
+    pub pcctl_addr: String,
+    /// Bearer token, only if pcctl's `LISTEN_ADDR` requires one.
+    pub pcctl_token: Option<String>,
 }
 
 /// Loads config from the process environment plus an optional `.env` file
@@ -46,9 +44,10 @@ pub fn load(args: impl IntoIterator<Item = String>) -> Result<(), ConfigError> {
         clap_debounce_ms: env.require_parse("CLAP_DEBOUNCE_MS")?,
         led_gpio_pin: env.optional_pin("LED_GPIO_PIN")?,
         enable_oled: env.bool_flag("ENABLE_OLED"),
-        wol_target_mac: env.require("WOL_TARGET_MAC")?,
-        wol_broadcast_addr: env.require("WOL_BROADCAST_ADDR")?,
-        wol_port: env.require_parse("WOL_PORT")?,
+        pcctl_addr: env.require("PCCTL_ADDR")?,
+        pcctl_token: Some(env.get_or("PCCTL_TOKEN", ""))
+            .map(|t| t.trim().to_string())
+            .filter(|t| !t.is_empty()),
     };
     let _ = CONFIG.set(config);
     Ok(())

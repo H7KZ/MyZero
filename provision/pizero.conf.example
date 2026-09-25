@@ -69,7 +69,7 @@ BACKUP_KEEP="5"
 # Use pizero-headless.sh to toggle this safely after install.
 HEADLESS="no"
 
-# ── Clapper (clap → Wake-on-LAN) ──────────────────────────────
+# ── Clapper (clap → pcctl wake; needs INSTALL_PCCTL) ──────────
 # Set to "yes" to install the clapper binary + systemd service.
 # Before running install.sh, cross-compile the binary on your dev machine:
 #   make build

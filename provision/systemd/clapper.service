@@ -1,7 +1,8 @@
 [Unit]
-Description=MyZero clapper (clap -> Wake-on-LAN)
-After=network-online.target
-Wants=network-online.target
+Description=MyZero clapper (clap -> pcctl wake)
+# A clap asks pcctl on loopback to wake the PC, so pcctl should be up first.
+After=network-online.target pcctl.service
+Wants=network-online.target pcctl.service
 
 [Service]
 # Config is read at startup from ENV_FILE — a named path rather than the

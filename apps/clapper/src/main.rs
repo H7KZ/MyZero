@@ -2,19 +2,25 @@ mod config;
 mod feedback;
 
 use devices::sound::Sound;
-use net::wol;
+use net::http;
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
-/// Clap-activated Wake-on-LAN for the Pi Zero 2.
+/// How long to wait for pcctl to accept the wake. It answers as soon as the
+/// magic packets are out, so this only bounds a wedged or absent pcctl.
+const PCCTL_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// Clap-activated wake for the Pi Zero 2.
 ///
 /// A KY-038 sound sensor's D0 pin fires on each loud clap; clap `CLAP_COUNT`
-/// times within `CLAP_WINDOW_MS` and clapper sends a WoL magic packet to the PC.
+/// times within `CLAP_WINDOW_MS` and clapper asks pcctl, on the same Pi, to
+/// wake the PC. pcctl owns the MAC, the broadcast spray and the one-power-
+/// operation-at-a-time rule, so clapper doesn't duplicate any of it.
 ///
 /// Usage:
 ///   clapper        run the clap detector (default)
 ///   clapper run    run the clap detector
-///   clapper wol    send the WoL magic packet once (test)
+///   clapper wake   ask pcctl to wake the PC once (test)
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     if let Err(e) = config::load(args.iter().cloned()) {
@@ -22,12 +28,13 @@ fn main() {
         std::process::exit(1);
     }
 
+    let args = appconfig::without_config_flag(&args);
     let cmd = args.get(1).cloned().unwrap_or_else(|| "run".into());
     match cmd.as_str() {
         "run" => run(),
-        "wol" => send_wol(),
+        "wake" => wake_once(),
         other => {
-            eprintln!("unknown command: {other:?} (try: run | wol)");
+            eprintln!("unknown command: {other:?} (try: run | wake)");
             std::process::exit(2);
         }
     }
@@ -36,7 +43,7 @@ fn main() {
 fn run() {
     println!("=== Clapper ===");
     println!(
-        "Clap {}x within {} ms → Wake-on-LAN",
+        "Clap {}x within {} ms → pcctl wake",
         config::get().clap_count,
         config::get().clap_window_ms
     );
@@ -84,30 +91,67 @@ fn run() {
     }
 }
 
-/// The clap pattern matched — send the magic packet.
-fn trigger(fb: &mut feedback::Feedback) {
+/// Why a wake request didn't go through, in the words the OLED shows.
+enum WakeError {
+    /// Nothing answered on `PCCTL_ADDR` — pcctl isn't running.
+    Unreachable(std::io::Error),
+    /// pcctl answered but refused or failed (auth, another power operation
+    /// already running, the send failed).
+    Refused(http::Response),
+}
+
+impl WakeError {
+    fn oled(&self) -> &'static str {
+        match self {
+            WakeError::Unreachable(_) => "pcctl nedostupny",
+            WakeError::Refused(_) => "Buzeni selhalo",
+        }
+    }
+}
+
+impl std::fmt::Display for WakeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            WakeError::Unreachable(e) => write!(f, "pcctl unreachable: {e}"),
+            WakeError::Refused(r) => write!(f, "pcctl answered {}: {}", r.status, r.body),
+        }
+    }
+}
+
+/// Asks pcctl to wake the PC — no waiting for it to come up.
+fn request_wake() -> Result<http::Response, WakeError> {
     let cfg = config::get();
-    println!("[trigger] Wake-on-LAN → {}", cfg.wol_target_mac);
-    let msg = match wol::send(&cfg.wol_target_mac, &cfg.wol_broadcast_addr, cfg.wol_port) {
-        Ok(()) => "Zapinam pocitac",
+    match http::post(
+        &cfg.pcctl_addr,
+        "/wake",
+        cfg.pcctl_token.as_deref(),
+        PCCTL_TIMEOUT,
+    ) {
+        Ok(r) if r.is_success() => Ok(r),
+        Ok(r) => Err(WakeError::Refused(r)),
+        Err(e) => Err(WakeError::Unreachable(e)),
+    }
+}
+
+/// The clap pattern matched — wake the PC.
+fn trigger(fb: &mut feedback::Feedback) {
+    println!("[trigger] pcctl wake → {}", config::get().pcctl_addr);
+    let msg = match request_wake() {
+        Ok(_) => "Zapinam pocitac",
         Err(e) => {
-            eprintln!("[wol] {e}");
-            "WoL selhal"
+            eprintln!("[wake] {e}");
+            e.oled()
         }
     };
     fb.triggered(msg);
 }
 
-fn send_wol() {
-    let cfg = config::get();
-    println!(
-        "[WoL] {} → {}:{}",
-        cfg.wol_target_mac, cfg.wol_broadcast_addr, cfg.wol_port
-    );
-    match wol::send(&cfg.wol_target_mac, &cfg.wol_broadcast_addr, cfg.wol_port) {
-        Ok(()) => println!("[WoL] magic packet sent"),
+fn wake_once() {
+    println!("[wake] pcctl → {}", config::get().pcctl_addr);
+    match request_wake() {
+        Ok(r) => println!("[wake] ok: {}", r.body),
         Err(e) => {
-            eprintln!("[WoL] failed: {e}");
+            eprintln!("[wake] {e}");
             std::process::exit(1);
         }
     }
