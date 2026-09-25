@@ -12,7 +12,7 @@
 //! caller asked for.
 
 use crate::config;
-use crate::hardware::{self, Actuation};
+use crate::hardware::{self, Actuation, LedReading};
 use net::{probe, wol};
 use std::io::Read;
 use std::process::{Command, Stdio};
@@ -26,14 +26,59 @@ const PROBE_TIMEOUT: Duration = Duration::from_millis(700);
 /// Gap between knocks while waiting for a booting PC.
 const PROBE_INTERVAL: Duration = Duration::from_secs(2);
 
+/// What the Pi can observe about the PC at one moment. The vocabulary is
+/// defined in CONTEXT.md; the probe decides Running, the power LED (if wired)
+/// tells the rest apart.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum PowerState {
+    Running,
+    Asleep,
+    Off,
+    /// Powered but not answering — still booting, or hung.
+    Unresponsive,
+    /// Not answering, and the LED can't separate Asleep from Off: none is
+    /// wired, or this board keeps it dark in sleep.
+    Down,
+}
+
+impl PowerState {
+    pub fn name(self) -> &'static str {
+        match self {
+            PowerState::Running => "running",
+            PowerState::Asleep => "asleep",
+            PowerState::Off => "off",
+            PowerState::Unresponsive => "unresponsive",
+            PowerState::Down => "down",
+        }
+    }
+
+    /// Combines the probe with an LED reading.
+    ///
+    /// `sleep_blinks` is what this board's LED does in sleep. Per Intel's
+    /// front-panel spec a single-colour LED goes dark in S3 and blinks only
+    /// while running with a message waiting — so on such a board dark can't
+    /// separate Asleep from Off, and a blink means powered-but-silent.
+    pub fn classify(answers_probe: bool, led: Option<LedReading>, sleep_blinks: bool) -> Self {
+        if answers_probe {
+            return PowerState::Running;
+        }
+        match (led, sleep_blinks) {
+            (None, _) => PowerState::Down,
+            (Some(LedReading::Lit), _) => PowerState::Unresponsive,
+            (Some(LedReading::Blinking), true) => PowerState::Asleep,
+            (Some(LedReading::Blinking), false) => PowerState::Unresponsive,
+            (Some(LedReading::Dark), true) => PowerState::Off,
+            (Some(LedReading::Dark), false) => PowerState::Down,
+        }
+    }
+}
+
 /// Result of a verb, shaped so both the CLI and the JSON API can render it.
 pub struct Outcome {
     pub ok: bool,
     pub message: String,
-    /// Whether the PC answered on `PC_PROBE_PORT` after the verb ran.
-    pub up: Option<bool>,
-    /// Whether the front-panel power LED is lit, if one is wired.
-    pub led: Option<bool>,
+    /// The PC's power state after the verb ran, when the verb observed it.
+    pub state: Option<PowerState>,
 }
 
 impl Outcome {
@@ -41,8 +86,7 @@ impl Outcome {
         Self {
             ok: true,
             message: message.into(),
-            up: None,
-            led: None,
+            state: None,
         }
     }
 
@@ -50,8 +94,7 @@ impl Outcome {
         Self {
             ok: false,
             message: message.into(),
-            up: None,
-            led: None,
+            state: None,
         }
     }
 
@@ -62,8 +105,8 @@ impl Outcome {
         }
     }
 
-    fn with_up(mut self, up: bool) -> Self {
-        self.up = Some(up);
+    fn with_state(mut self, state: PowerState) -> Self {
+        self.state = Some(state);
         self
     }
 }
@@ -113,36 +156,51 @@ pub fn is_up() -> bool {
     probe::tcp_up(&cfg.pc_host, cfg.pc_probe_port, PROBE_TIMEOUT)
 }
 
-/// Current state, as a one-liner plus the raw flags.
+/// Probes the PC and watches its LED at the same time — the LED needs a
+/// sampling window anyway, so the probe rides along for free.
+fn sense() -> (bool, Option<LedReading>) {
+    thread::scope(|s| {
+        let led = s.spawn(hardware::power_led);
+        let up = is_up();
+        (up, led.join().unwrap_or(None))
+    })
+}
+
+/// The PC's current power state, plus the LED reading it was derived from.
+fn observe() -> (PowerState, Option<LedReading>) {
+    let (up, led) = sense();
+    let state = PowerState::classify(up, led, config::get().power_led_blinks_in_sleep);
+    (state, led)
+}
+
+/// Current state, as a one-liner plus the state itself.
 ///
 /// Not gated: reading state should always work, including while a wake is
 /// still waiting for the PC to come up.
 pub fn status() -> Outcome {
     let cfg = config::get();
-    let up = is_up();
-    let led = hardware::power_led();
+    let (state, led) = observe();
     let where_ = format!("{}:{}", cfg.pc_host, cfg.pc_probe_port);
 
-    let mut message = if up {
-        format!("up — {where_} answering")
-    } else {
-        format!("down — no answer on {where_}")
-    };
     // The LED and the probe disagreeing is informative, not contradictory: it's
     // how "powered but still in POST" and "hung after boot" look from here.
-    match led {
-        Some(true) if !up => message.push_str(", but the power LED is lit (booting, or hung)"),
-        Some(false) if up => {
-            message.push_str(", though the power LED reads dark (check the wiring)")
+    let mut message = match state {
+        PowerState::Running => format!("running — {where_} answering"),
+        PowerState::Asleep => format!("asleep — no answer on {where_}, power LED blinking"),
+        PowerState::Off => format!("off — no answer on {where_}, power LED dark"),
+        PowerState::Unresponsive => {
+            format!("unresponsive — power LED on but {where_} is silent (booting, or hung)")
         }
-        Some(true) => message.push_str(", power LED lit"),
-        Some(false) => message.push_str(", power LED dark"),
-        None => {}
+        PowerState::Down if led.is_some() => {
+            format!("down — no answer on {where_}, power LED dark (asleep or off)")
+        }
+        PowerState::Down => format!("down — no answer on {where_}"),
+    };
+    if state == PowerState::Running && led == Some(LedReading::Dark) {
+        message.push_str(", though the power LED reads dark (check the wiring)");
     }
 
-    let mut outcome = Outcome::ok(message).with_up(up);
-    outcome.led = led;
-    outcome
+    Outcome::ok(message).with_state(state)
 }
 
 // ── Wake ──────────────────────────────────────────────────────────────────
@@ -187,16 +245,15 @@ pub fn wake(wait: bool) -> Outcome {
             PROBE_INTERVAL,
             deadline,
         ) {
-            Some(took) => {
-                Outcome::ok(format!("sent {sprayed}; up after {}s", took.as_secs())).with_up(true)
-            }
+            Some(took) => Outcome::ok(format!("sent {sprayed}; running after {}s", took.as_secs()))
+                .with_state(PowerState::Running),
             None => Outcome::err(format!(
                 "sent {sprayed}, but {}:{} stayed silent for {}s",
                 cfg.pc_host,
                 cfg.pc_probe_port,
                 deadline.as_secs()
             ))
-            .with_up(false),
+            .with_state(observe().0),
         }
     })
 }
@@ -224,9 +281,11 @@ fn power_down(verb: &str, command: &str) -> Outcome {
             verb.to_uppercase()
         ));
     }
-    if !is_up() {
-        // Not an error: the PC is already off, which is what was asked for.
-        return Outcome::ok(format!("{verb}: PC already down")).with_up(false);
+    let (state, _) = observe();
+    if state != PowerState::Running {
+        // Not an error: the PC is already not running, which is what was
+        // asked for.
+        return Outcome::ok(format!("{verb}: PC already {}", state.name())).with_state(state);
     }
     match run(
         command,
@@ -380,6 +439,47 @@ mod tests {
         assert!(Gate::acquire().is_none());
         drop(first);
         assert!(Gate::acquire().is_some(), "gate must reopen on drop");
+    }
+
+    #[test]
+    fn answering_the_probe_is_running_whatever_the_led_says() {
+        for led in [None, Some(LedReading::Dark), Some(LedReading::Blinking)] {
+            for blinks in [false, true] {
+                assert_eq!(PowerState::classify(true, led, blinks), PowerState::Running);
+            }
+        }
+    }
+
+    #[test]
+    fn without_an_led_silence_is_down() {
+        assert_eq!(PowerState::classify(false, None, true), PowerState::Down);
+    }
+
+    #[test]
+    fn a_steady_led_on_a_silent_pc_is_unresponsive() {
+        assert_eq!(
+            PowerState::classify(false, Some(LedReading::Lit), false),
+            PowerState::Unresponsive
+        );
+    }
+
+    #[test]
+    fn on_a_board_that_blinks_in_sleep_the_led_separates_asleep_from_off() {
+        let blink = Some(LedReading::Blinking);
+        let dark = Some(LedReading::Dark);
+        assert_eq!(PowerState::classify(false, blink, true), PowerState::Asleep);
+        assert_eq!(PowerState::classify(false, dark, true), PowerState::Off);
+    }
+
+    #[test]
+    fn on_a_board_that_goes_dark_in_sleep_dark_is_ambiguous_and_blink_is_powered() {
+        let blink = Some(LedReading::Blinking);
+        let dark = Some(LedReading::Dark);
+        assert_eq!(PowerState::classify(false, dark, false), PowerState::Down);
+        assert_eq!(
+            PowerState::classify(false, blink, false),
+            PowerState::Unresponsive
+        );
     }
 
     #[test]

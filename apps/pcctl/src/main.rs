@@ -10,23 +10,23 @@ mod http;
 /// Everything else (probing, sleeping, shutting down) is layer 3 and rides SSH.
 ///
 /// Usage:
-///   pcctl status            is the PC up? (TCP knock on PC_PROBE_PORT)
+///   pcctl status            running / asleep / off / unresponsive / down
 ///   pcctl wake [--wait]     send the magic packet; --wait blocks until it answers
 ///   pcctl sleep             run SLEEP_COMMAND on the PC
 ///   pcctl shutdown          run SHUTDOWN_COMMAND on the PC
 ///   pcctl press             tap the front-panel power switch (GPIO)
 ///   pcctl force-off --yes   hold it past the ATX cut-off — loses unsaved work
 ///   pcctl reset --yes       pulse the front-panel reset switch
-///   pcctl serve             HTTP control API on LISTEN_ADDR
-///   pcctl config            print the baked-in configuration
+///   pcctl serve             HTTP control API + phone page
+///   pcctl config            print the loaded configuration
 fn main() {
     let all_args: Vec<String> = std::env::args().collect();
-    if let Err(e) = config::load(all_args) {
+    if let Err(e) = config::load(all_args.iter().cloned()) {
         eprintln!("[pcctl] config error: {e}");
         std::process::exit(1);
     }
 
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    let args: Vec<String> = appconfig::without_config_flag(all_args.get(1..).unwrap_or_default());
     let cmd = args.first().map(String::as_str).unwrap_or("status");
     let flags: Vec<&str> = args.iter().skip(1).map(String::as_str).collect();
 
@@ -77,15 +77,16 @@ fn print_usage() {
         "\
 pcctl — remote power control for the PC
 
-  pcctl status            is the PC up? (TCP knock on PC_PROBE_PORT)
+  pcctl status            running / asleep / off / unresponsive / down
   pcctl wake [--wait]     send the Wake-on-LAN magic packet
   pcctl sleep             run SLEEP_COMMAND on the PC
   pcctl shutdown          run SHUTDOWN_COMMAND on the PC
   pcctl press             tap the front-panel power switch (GPIO)
   pcctl force-off --yes   hold it past the ATX cut-off — loses unsaved work
   pcctl reset --yes       pulse the front-panel reset switch
-  pcctl serve             HTTP control API on LISTEN_ADDR
-  pcctl config            print the baked-in configuration
+  pcctl serve             HTTP control API + phone page (LISTEN_ADDR,
+                          TAILNET_LISTEN_ADDR)
+  pcctl config            print the loaded configuration
 
 Configuration is read at startup from the environment, plus an optional \
 .env file (--config <path> / ENV_FILE, else .env next to the binary or in \
@@ -112,12 +113,26 @@ fn print_config() {
         match (cfg.power_sw_gpio_pin, cfg.reset_sw_gpio_pin) {
             (None, None) => "(no switch wired)".to_string(),
             (pwr, rst) => format!(
-                "PWR_SW {}, RESET_SW {}, LED {} — press {} ms, force-off {} ms",
+                "PWR_SW {}, RESET_SW {} — press {} ms, force-off {} ms",
                 pin(pwr),
                 pin(rst),
-                pin(cfg.power_led_gpio_pin),
                 cfg.press_ms,
                 cfg.force_off_ms
+            ),
+        }
+    );
+    println!(
+        "power LED:      {}",
+        match cfg.power_led_gpio_pin {
+            None => "(not wired — asleep and off both read as down)".to_string(),
+            Some(p) => format!(
+                "BCM {p}, sampled {} ms, {} in sleep",
+                cfg.power_led_sample_ms,
+                if cfg.power_led_blinks_in_sleep {
+                    "blinks"
+                } else {
+                    "dark"
+                }
             ),
         }
     );
@@ -131,13 +146,20 @@ fn print_config() {
     );
     println!("sleep:          {}", or_unset(&cfg.sleep_command));
     println!("shutdown:       {}", or_unset(&cfg.shutdown_command));
-    println!("listen:         {}", cfg.listen_addr);
     println!(
-        "api token:      {}",
+        "local listen:   {} — {}",
+        cfg.listen_addr,
         if cfg.api_token.trim().is_empty() {
-            "(unset — serve refuses any non-loopback bind)"
+            "no token (loopback only)"
         } else {
-            "(set)"
+            "API_TOKEN required"
+        }
+    );
+    println!(
+        "tailnet listen: {}",
+        match &cfg.tailnet_listen_addr {
+            None => "(off)".to_string(),
+            Some(addr) => format!("{addr} — allowed: {}", cfg.allowed_users.join(", ")),
         }
     );
     println!("wake timeout:   {}s", cfg.wake_timeout_secs);

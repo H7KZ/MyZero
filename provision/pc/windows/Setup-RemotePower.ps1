@@ -329,7 +329,7 @@ function Show-Report {
     Log-Info "Wake-armed devices:"
     powercfg /devicequery wake_armed | ForEach-Object { Write-Host "                 $_" }
 
-    Section 'Paste into apps/pcctl/.env on the Pi'
+    Section 'Paste into apps/pcctl/.env on your dev machine, then: make env BIN=pcctl'
     $prefix = if ($ip) { ($ip -split '\.')[0..2] -join '.' } else { '192.168.1' }
     Write-Host "PC_MAC=$mac"
     Write-Host "PC_HOST=$ip"

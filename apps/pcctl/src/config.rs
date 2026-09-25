@@ -48,6 +48,12 @@ pub struct Config {
     /// True if the LED wiring pulls the line low while lit.
     #[cfg_attr(not(feature = "gpio"), allow(dead_code))]
     pub power_led_invert: bool,
+    /// How long one LED reading watches the pin, to catch a blink.
+    #[cfg_attr(not(feature = "gpio"), allow(dead_code))]
+    pub power_led_sample_ms: u64,
+    /// True if this board blinks the power LED in sleep; false if it goes
+    /// dark (the Intel front-panel spec's single-colour behaviour).
+    pub power_led_blinks_in_sleep: bool,
     /// Short press — the ACPI power event (on, or graceful shutdown).
     pub press_ms: u64,
     /// Long press — the hard cut. Requires explicit confirmation.
@@ -58,10 +64,14 @@ pub struct Config {
     pub press_cooldown_secs: u64,
 
     // ── HTTP control API ─────────────────────────────────────────────────
-    /// `ip:port` the `serve` subcommand binds.
+    /// `ip:port` for local callers (and, with a token, LAN clients).
     pub listen_addr: String,
-    /// Bearer token for the HTTP API; empty = no auth (loopback only).
+    /// Bearer token for `listen_addr`; empty = no auth (loopback only).
     pub api_token: String,
+    /// Loopback `ip:port` that `tailscale serve` proxies to. `None` = off.
+    pub tailnet_listen_addr: Option<String>,
+    /// Tailscale logins allowed through `tailnet_listen_addr`, lowercased.
+    pub allowed_users: Vec<String>,
     /// Seconds `--wait` polls for the PC to answer on `pc_probe_port`.
     pub wake_timeout_secs: u64,
 }
@@ -87,6 +97,20 @@ pub fn load(args: impl IntoIterator<Item = String>) -> Result<(), ConfigError> {
     let wol_bind = env.get_or("WOL_BIND", "");
     let wol_bind = (!wol_bind.trim().is_empty()).then(|| wol_bind.trim().to_string());
 
+    let tailnet_listen_addr = env.get_or("TAILNET_LISTEN_ADDR", "");
+    let tailnet_listen_addr =
+        (!tailnet_listen_addr.trim().is_empty()).then(|| tailnet_listen_addr.trim().to_string());
+
+    let power_led_blinks_in_sleep = match env.get_or("POWER_LED_SLEEP", "dark").trim() {
+        "dark" => false,
+        "blink" => true,
+        other => {
+            return Err(ConfigError(format!(
+                "POWER_LED_SLEEP={other:?} — expected dark or blink"
+            )))
+        }
+    };
+
     let config = Config {
         source: env
             .source
@@ -111,6 +135,8 @@ pub fn load(args: impl IntoIterator<Item = String>) -> Result<(), ConfigError> {
         reset_sw_gpio_pin: env.optional_pin("RESET_SW_GPIO_PIN")?,
         power_led_gpio_pin: env.optional_pin("POWER_LED_GPIO_PIN")?,
         power_led_invert: env.bool_flag("POWER_LED_INVERT"),
+        power_led_sample_ms: env.parse_or("POWER_LED_SAMPLE_MS", 2000)?,
+        power_led_blinks_in_sleep,
         press_ms: env.require_parse("PRESS_MS")?,
         force_off_ms: env.require_parse("FORCE_OFF_MS")?,
         reset_ms: env.require_parse("RESET_MS")?,
@@ -118,19 +144,23 @@ pub fn load(args: impl IntoIterator<Item = String>) -> Result<(), ConfigError> {
 
         listen_addr: env.require("LISTEN_ADDR")?,
         api_token: env.get_or("API_TOKEN", ""),
+        tailnet_listen_addr,
+        allowed_users: split_list(&env.get_or("ALLOWED_USERS", ""))
+            .into_iter()
+            .map(|u| u.to_lowercase())
+            .collect(),
         wake_timeout_secs: env.require_parse("WAKE_TIMEOUT_SECS")?,
     };
 
-    // pcctl's one hard security rule: refuse to even start configured to bind
-    // a non-loopback address without a token. Checked here (not just in
-    // http::serve) so `pcctl config` and every other verb see the same
-    // validation up front.
-    if config.api_token.trim().is_empty() && !is_loopback(&config.listen_addr) {
-        return Err(ConfigError(format!(
-            "refusing to configure LISTEN_ADDR={} without an API_TOKEN — set one in .env (openssl rand -hex 32)",
-            config.listen_addr
-        )));
-    }
+    // Checked here (not just in http::serve) so `pcctl config` and every other
+    // verb see the same validation up front.
+    check_listeners(
+        &config.listen_addr,
+        &config.api_token,
+        config.tailnet_listen_addr.as_deref(),
+        &config.allowed_users,
+    )
+    .map_err(ConfigError)?;
 
     let _ = CONFIG.set(config);
     Ok(())
@@ -151,9 +181,86 @@ fn split_list(raw: &str) -> Vec<String> {
         .collect()
 }
 
+/// pcctl's hard security rules for what it will listen on.
+///
+/// - `LISTEN_ADDR` off loopback needs a token: an open power switch reachable
+///   from the network is a power switch for anyone who can route to it.
+/// - `TAILNET_LISTEN_ADDR` must be loopback: it trusts the identity headers
+///   `tailscale serve` adds, and anyone who can reach it directly could forge
+///   them.
+/// - `TAILNET_LISTEN_ADDR` needs `ALLOWED_USERS`: fail closed rather than let
+///   every tailnet user (or a device shared into the tailnet) in.
+fn check_listeners(
+    listen_addr: &str,
+    api_token: &str,
+    tailnet_listen_addr: Option<&str>,
+    allowed_users: &[String],
+) -> Result<(), String> {
+    if api_token.trim().is_empty() && !is_loopback(listen_addr) {
+        return Err(format!(
+            "refusing to configure LISTEN_ADDR={listen_addr} without an API_TOKEN — set one in .env (openssl rand -hex 32)"
+        ));
+    }
+    if let Some(tailnet) = tailnet_listen_addr {
+        if !is_loopback(tailnet) {
+            return Err(format!(
+                "TAILNET_LISTEN_ADDR={tailnet} must be a loopback address (127.0.0.1:PORT) — it trusts tailscale serve's identity headers, which anyone reaching it directly could forge"
+            ));
+        }
+        if tailnet == listen_addr {
+            return Err(format!(
+                "TAILNET_LISTEN_ADDR and LISTEN_ADDR are both {tailnet} — they must be different ports"
+            ));
+        }
+        if allowed_users.is_empty() {
+            return Err(
+                "TAILNET_LISTEN_ADDR is set but ALLOWED_USERS is empty — list the Tailscale logins allowed in (e.g. you@example.com)"
+                    .into(),
+            );
+        }
+    }
+    Ok(())
+}
+
 /// Is this bind address reachable only from the Pi itself?
-fn is_loopback(addr: &str) -> bool {
+pub fn is_loopback(addr: &str) -> bool {
     let host = addr.rsplit_once(':').map_or(addr, |(h, _)| h);
     let host = host.trim_start_matches('[').trim_end_matches(']');
     host == "localhost" || host == "::1" || host.starts_with("127.")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn users(list: &[&str]) -> Vec<String> {
+        list.iter().map(|u| u.to_string()).collect()
+    }
+
+    #[test]
+    fn open_listen_addr_needs_a_token() {
+        assert!(check_listeners("127.0.0.1:8080", "", None, &[]).is_ok());
+        assert!(check_listeners("0.0.0.0:8080", "", None, &[]).is_err());
+        assert!(check_listeners("0.0.0.0:8080", "tok", None, &[]).is_ok());
+    }
+
+    #[test]
+    fn tailnet_listener_must_be_loopback() {
+        let me = users(&["me@example.com"]);
+        assert!(check_listeners("127.0.0.1:8080", "", Some("127.0.0.1:8081"), &me).is_ok());
+        let err = check_listeners("127.0.0.1:8080", "", Some("100.64.0.1:8081"), &me).unwrap_err();
+        assert!(err.contains("loopback"), "{err}");
+    }
+
+    #[test]
+    fn tailnet_listener_fails_closed_without_an_allowlist() {
+        let err = check_listeners("127.0.0.1:8080", "", Some("127.0.0.1:8081"), &[]).unwrap_err();
+        assert!(err.contains("ALLOWED_USERS"), "{err}");
+    }
+
+    #[test]
+    fn the_two_listeners_cannot_share_a_port() {
+        let me = users(&["me@example.com"]);
+        assert!(check_listeners("127.0.0.1:8080", "", Some("127.0.0.1:8080"), &me).is_err());
+    }
 }

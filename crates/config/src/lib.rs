@@ -157,9 +157,41 @@ impl Env {
     }
 }
 
+/// The command-line arguments with `--config <path>` taken out, so an app can
+/// read its subcommand positionally whether or not a config path was given.
+pub fn without_config_flag(args: &[String]) -> Vec<String> {
+    let mut out = Vec::with_capacity(args.len());
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
+        if arg == "--config" {
+            iter.next(); // its value
+        } else {
+            out.push(arg.clone());
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn strips_the_config_flag_and_its_value_wherever_it_sits() {
+        let args = |list: &[&str]| list.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(
+            without_config_flag(&args(&["pcctl", "--config", "/x.env", "serve"])),
+            args(&["pcctl", "serve"])
+        );
+        assert_eq!(
+            without_config_flag(&args(&["pcctl", "wake", "--config", "/x.env", "--wait"])),
+            args(&["pcctl", "wake", "--wait"])
+        );
+        assert_eq!(
+            without_config_flag(&args(&["pcctl", "status"])),
+            args(&["pcctl", "status"])
+        );
+    }
 
     #[test]
     fn parses_env_style_lines() {

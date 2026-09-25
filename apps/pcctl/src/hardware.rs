@@ -12,6 +12,36 @@
 use crate::config;
 use std::time::Duration;
 
+/// What the front-panel power LED did over one sampling window.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[cfg_attr(not(feature = "gpio"), allow(dead_code))]
+pub enum LedReading {
+    Dark,
+    Lit,
+    /// Changed at least once inside the window — a sleep blink, or a PWM
+    /// "breathing" LED seen through the optocoupler.
+    Blinking,
+}
+
+impl LedReading {
+    /// Reduces a window of samples to one reading. `None` for an empty window.
+    ///
+    /// A single sample can't tell a blink from a steady state — it just lands
+    /// on whichever half of the blink cycle happens to be current — so the
+    /// caller samples across a window longer than the slowest blink.
+    #[cfg_attr(not(feature = "gpio"), allow(dead_code))]
+    pub fn from_samples(samples: &[bool]) -> Option<Self> {
+        let first = *samples.first()?;
+        Some(if samples.iter().any(|&s| s != first) {
+            LedReading::Blinking
+        } else if first {
+            LedReading::Lit
+        } else {
+            LedReading::Dark
+        })
+    }
+}
+
 /// What a press is meant to achieve — which decides the pulse length and
 /// whether the caller has to confirm it.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -63,10 +93,14 @@ impl Actuation {
 
 #[cfg(feature = "gpio")]
 mod imp {
-    use super::Actuation;
+    use super::{Actuation, LedReading};
     use crate::config;
     use devices::powerswitch::{PowerLed, PowerSwitch};
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
+
+    /// Gap between LED samples — fine enough to catch a PWM "breathing" LED
+    /// mid-ramp, coarse enough to be free on the Zero 2.
+    const LED_SAMPLE_EVERY: Duration = Duration::from_millis(20);
 
     pub fn actuate(what: Actuation) -> Result<String, String> {
         let Some(pin) = what.pin() else {
@@ -96,14 +130,21 @@ mod imp {
         ))
     }
 
-    /// `Some(true)` if the PC's power LED is lit, `None` if no LED is wired or
-    /// the GPIO can't be read.
-    pub fn power_led() -> Option<bool> {
+    /// Watches the PC's power LED for `POWER_LED_SAMPLE_MS`. `None` if no LED
+    /// is wired or the GPIO can't be read.
+    pub fn power_led() -> Option<LedReading> {
         let cfg = config::get();
         let pin = cfg.power_led_gpio_pin?;
-        PowerLed::new(pin, cfg.power_led_invert)
-            .ok()
-            .map(|led| led.is_lit())
+        let led = PowerLed::new(pin, cfg.power_led_invert).ok()?;
+
+        let window = Duration::from_millis(cfg.power_led_sample_ms);
+        let started = Instant::now();
+        let mut samples = vec![led.is_lit()];
+        while started.elapsed() < window {
+            std::thread::sleep(LED_SAMPLE_EVERY);
+            samples.push(led.is_lit());
+        }
+        LedReading::from_samples(&samples)
     }
 
     /// Drives every configured switch low, releasing anything a previous crash
@@ -130,7 +171,7 @@ mod imp {
 
 #[cfg(not(feature = "gpio"))]
 mod imp {
-    use super::Actuation;
+    use super::{Actuation, LedReading};
 
     pub fn actuate(what: Actuation) -> Result<String, String> {
         Err(format!(
@@ -139,7 +180,7 @@ mod imp {
         ))
     }
 
-    pub fn power_led() -> Option<bool> {
+    pub fn power_led() -> Option<LedReading> {
         None
     }
 
@@ -151,3 +192,34 @@ mod imp {
 }
 
 pub use imp::{actuate, available, power_led, release_all};
+
+#[cfg(test)]
+mod tests {
+    use super::LedReading;
+
+    #[test]
+    fn steady_windows_read_as_lit_or_dark() {
+        assert_eq!(LedReading::from_samples(&[true; 5]), Some(LedReading::Lit));
+        assert_eq!(
+            LedReading::from_samples(&[false; 5]),
+            Some(LedReading::Dark)
+        );
+    }
+
+    #[test]
+    fn any_change_inside_the_window_is_a_blink() {
+        assert_eq!(
+            LedReading::from_samples(&[false, false, true, true]),
+            Some(LedReading::Blinking)
+        );
+        assert_eq!(
+            LedReading::from_samples(&[true, true, true, false]),
+            Some(LedReading::Blinking)
+        );
+    }
+
+    #[test]
+    fn an_empty_window_is_no_reading() {
+        assert_eq!(LedReading::from_samples(&[]), None);
+    }
+}

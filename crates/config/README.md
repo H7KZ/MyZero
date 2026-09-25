@@ -30,6 +30,9 @@ let port: u16 = env.require_parse("PC_PROBE_PORT")?;
 let timeout: u32 = env.parse_or("WAKE_TIMEOUT_SECS", 120)?;
 let pin = env.optional_pin("POWER_SW_GPIO_PIN")?;   // "0" or missing → None
 let oled = env.bool_flag("ENABLE_OLED");            // "true"/"1"/"yes" → true
+
+// The subcommand, wherever `--config <path>` sat on the command line:
+let args = appconfig::without_config_flag(&std::env::args().collect::<Vec<_>>());
 ```
 
 Each app's own `.env.example` is the canonical reference for its keys — see

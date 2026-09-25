@@ -4,7 +4,7 @@ After=network-online.target
 Wants=network-online.target
 
 [Service]
-# Config (PC_MAC, API_TOKEN, ...) is read at startup from ENV_FILE — a named
+# Config (PC_MAC, ALLOWED_USERS, ...) is read at startup from ENV_FILE — a named
 # path rather than the default ./.env, since clapper and pcctl share
 # %%HOME%%. Deploy it there, chmod 600, before starting the service.
 WorkingDirectory=%%HOME%%
