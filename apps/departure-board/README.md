@@ -43,7 +43,7 @@ Single stop (clock in header):
 ```
 ┌─────────────────────┐
 │Example St      12:34│  ← stop name + local clock
-│22   North Loop    2m │
+│1    North Loop   2m │
 │20   City Park    5m │
 │35   Airport     12m │
 │A    East Depot   18m│
